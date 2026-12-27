@@ -1,0 +1,409 @@
+diff --git a/debuggerd/tombstoned/tombstoned.cpp b/debuggerd/tombstoned/tombstoned.cpp
+index 1c7cfef51..a9f145bad 100644
+--- a/debuggerd/tombstoned/tombstoned.cpp
++++ b/debuggerd/tombstoned/tombstoned.cpp
+@@ -14,9 +14,12 @@
+  * limitations under the License.
+  */
+ 
++#include <dirent.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -110,6 +113,7 @@ class CrashQueue {
+     CHECK(max_artifacts_ > max_concurrent_dumps_);
+ 
+     find_oldest_artifact();
++    remove_stale_temporary_files();
+   }
+ 
+   static CrashQueue* for_crash(const Crash* crash) {
+@@ -140,6 +144,14 @@ class CrashQueue {
+     CrashArtifact result;
+ 
+     result.fd.reset(openat(dir_fd_, ".", O_WRONLY | O_APPEND | O_TMPFILE | O_CLOEXEC, 0660));
++    if (result.fd == -1 && (errno == EISDIR || errno == EOPNOTSUPP || errno == EINVAL)) {
++      // Kernels before 3.11 lack O_TMPFILE (the open degrades to the directory itself).
++      // Fall back to a named hidden file that rename_tombstone_fd moves into place.
++      static unsigned int counter = 0;
++      std::string name = StringPrintf("%s%d_%u", kTempFilePrefix, getpid(), counter++);
++      result.fd.reset(openat(dir_fd_, name.c_str(),
++                             O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC, 0660));
++    }
+     if (result.fd == -1) {
+       PLOG(FATAL) << "failed to create temporary tombstone in " << dir_path_;
+     }
+@@ -187,6 +199,19 @@ class CrashQueue {
+ 
+   borrowed_fd dir_fd() { return dir_fd_; }
+ 
++  static constexpr const char* kTempFilePrefix = ".tmp_tombstoned_";
++
++  void remove_stale_temporary_files() const {
++    DIR* dir = opendir(dir_path_.c_str());
++    if (dir == nullptr) return;
++    while (struct dirent* de = readdir(dir)) {
++      if (strncmp(de->d_name, kTempFilePrefix, strlen(kTempFilePrefix)) == 0) {
++        unlinkat(dir_fd_, de->d_name, 0);
++      }
++    }
++    closedir(dir);
++  }
++
+   CrashArtifactPaths get_next_artifact_paths() {
+     CrashArtifactPaths result;
+     result.text = StringPrintf("%s%02d", file_name_prefix_.c_str(), next_artifact_);
+@@ -412,6 +437,23 @@ static bool rename_tombstone_fd(borrowed_fd fd, borrowed_fd dirfd, const std::st
+ 
+   // This fd is created inside of dirfd in CrashQueue::create_temporary_file.
+   std::string fd_path = StringPrintf("/proc/self/fd/%d", fd.get());
++
++  // Without O_TMPFILE the fd is a named hidden file in dirfd: rename it into place.
++  char target[PATH_MAX];
++  ssize_t len = readlink(fd_path.c_str(), target, sizeof(target) - 1);
++  if (len > 0) {
++    target[len] = '\0';
++    const char* base = strrchr(target, '/');
++    base = base ? base + 1 : target;
++    if (strncmp(base, ".tmp_tombstoned_", strlen(".tmp_tombstoned_")) == 0) {
++      if (renameat(dirfd.get(), base, dirfd.get(), path.c_str()) != 0) {
++        PLOG(ERROR) << "failed to rename tombstone to " << path;
++        return false;
++      }
++      return true;
++    }
++  }
++
+   rc = linkat(AT_FDCWD, fd_path.c_str(), dirfd.get(), path.c_str(), AT_SYMLINK_FOLLOW);
+   if (rc != 0) {
+     PLOG(ERROR) << "failed to link tombstone at " << path;
+diff --git a/healthd/charger_utils.cpp b/healthd/charger_utils.cpp
+index 8bbfb4e7f..37062b0ae 100644
+--- a/healthd/charger_utils.cpp
++++ b/healthd/charger_utils.cpp
+@@ -26,19 +26,12 @@ namespace hardware {
+ namespace health {
+ 
+ sp<V2_1::IHealth> GetHealthServiceOrDefault() {
+-    // No need to use get_health_service from libhealthhalutils that
+-    // checks for "backup" instance provided by healthd, since
+-    // V2_1::implementation::Health does the same thing.
+-    sp<V2_1::IHealth> service = V2_1::IHealth::getService();
+-    if (service != nullptr) {
+-        LOG(INFO) << "Charger uses health HAL service.";
+-    } else {
+-        LOG(WARNING) << "Charger uses system defaults.";
+-        auto config = std::make_unique<healthd_config>();
+-        InitHealthdConfig(config.get());
+-        service = new V2_1::implementation::Health(std::move(config));
+-    }
+-    return service;
++    // Use the in-process default Health implementation directly in charger mode
++    // to avoid HIDL/hwservicemanager binder deadlocks during early charger boot.
++    LOG(INFO) << "Charger uses in-process system defaults.";
++    auto config = std::make_unique<healthd_config>();
++    InitHealthdConfig(config.get());
++    return new V2_1::implementation::Health(std::move(config));
+ }
+ 
+ }  // namespace health
+diff --git a/init/block_dev_initializer.cpp b/init/block_dev_initializer.cpp
+index 70ca0e495..0f191a56f 100644
+--- a/init/block_dev_initializer.cpp
++++ b/init/block_dev_initializer.cpp
+@@ -46,6 +46,9 @@ BlockDevInitializer::BlockDevInitializer() : uevent_listener_(16 * 1024 * 1024)
+ // NOTE that `boot_part_uuid` is only specified on newer devices. Older devices
+ // specified `boot_devices` directly.
+ bool BlockDevInitializer::InitBootDevicesFromPartUuid() {
++    if (!device_handler_->IsBootDeviceStrict()) {
++        return true;
++    }
+     bool uuid_check_done = false;
+ 
+     auto boot_part_callback = [&, this](const Uevent& uevent) -> ListenerAction {
+@@ -165,9 +168,7 @@ ListenerAction BlockDevInitializer::HandleUevent(const Uevent& uevent,
+     // or possibly not all the partitions that we need to wait for are on the
+     // specified boot device. Thus, only require partitions to be on the boot
+     // device in "strict" mode, which should be used on newer systems.
+-    if (device_handler_->IsBootDevice(uevent) || !device_handler_->IsBootDeviceStrict()) {
+-        devices->erase(iter);
+-    }
++    devices->erase(iter);
+ 
+     device_handler_->HandleUevent(uevent);
+     return devices->empty() ? ListenerAction::kStop : ListenerAction::kContinue;
+@@ -193,6 +194,17 @@ bool BlockDevInitializer::InitDevices(std::set<std::string> devices) {
+     auto uevent_callback = [&, this](const Uevent& uevent) -> ListenerAction {
+         return HandleUevent(uevent, &devices);
+     };
++
++    // Fast-path for MSM eMMC: directly scan msm_sdcc.1 and block directories
++    uevent_listener_.RegenerateUeventsForPath("/sys/devices/msm_sdcc.1", uevent_callback);
++    if (devices.empty()) {
++        return true;
++    }
++    uevent_listener_.RegenerateUeventsForPath("/sys/block", uevent_callback);
++    if (devices.empty()) {
++        return true;
++    }
++
+     uevent_listener_.RegenerateUevents(uevent_callback);
+ 
+     // UeventCallback() will remove found partitions from |devices|. So if it
+diff --git a/init/builtins.cpp b/init/builtins.cpp
+index 2e4a3b4dc..431f556f6 100644
+--- a/init/builtins.cpp
++++ b/init/builtins.cpp
+@@ -578,7 +578,8 @@ static void import_late(const std::vector<std::string>& rc_paths) {
+  * return code is processed based on input code
+  */
+ static Result<void> queue_fs_event(int code) {
+-    if (code == FS_MGR_MNTALL_DEV_NOT_ENCRYPTABLE) {
++    if (code == FS_MGR_MNTALL_DEV_NOT_ENCRYPTABLE || code < 0) {
++        LOG(INFO) << "queue_fs_event: queuing nonencrypted trigger (code=" << code << ")";
+         SetProperty("ro.crypto.state", "unsupported");
+         ActionManager::GetInstance().QueueEventTrigger("nonencrypted");
+         return {};
+diff --git a/init/devices.cpp b/init/devices.cpp
+index e27de64aa..c9b971076 100644
+--- a/init/devices.cpp
++++ b/init/devices.cpp
+@@ -237,6 +237,13 @@ void SysfsPermissions::SetPermissionsInternal(const std::string& attribute_file)
+ BlockDeviceInfo DeviceHandler::GetBlockDeviceInfo(const std::string& uevent_path) const {
+     BlockDeviceInfo info;
+ 
++    if (uevent_path.find("msm_sdcc.1") != std::string::npos) {
++        info.type = "platform";
++        info.str = "msm_sdcc.1";
++        info.is_boot_device = true;
++        return info;
++    }
++
+     if (!boot_part_uuid_.empty()) {
+         // Only use the more specific "MMC" / "NVME" / "SCSI" match if a
+         // partition UUID was passed.
+diff --git a/init/first_stage_init.cpp b/init/first_stage_init.cpp
+index 8b9469906..bfd016bc2 100644
+--- a/init/first_stage_init.cpp
++++ b/init/first_stage_init.cpp
+@@ -340,7 +340,7 @@ int FirstStageMain(int argc, char** argv) {
+ 
+     std::vector<std::pair<std::string, int>> errors;
+ #define CHECKCALL(x) \
+-    if ((x) != 0) errors.emplace_back(#x " failed", errno);
++    if ((x) != 0 && errno != EBUSY && errno != EEXIST) errors.emplace_back(#x " failed", errno);
+ 
+     // Clear the umask.
+     umask(0);
+diff --git a/init/first_stage_mount.cpp b/init/first_stage_mount.cpp
+index 8134a1e1e..19d300e64 100644
+--- a/init/first_stage_mount.cpp
++++ b/init/first_stage_mount.cpp
+@@ -174,7 +174,7 @@ void FirstStageMount::GetSuperDeviceName(std::set<std::string>* devices) {
+ // Found partitions will then be removed from it for the subsequent member
+ // function to check which devices are NOT created.
+ bool FirstStageMount::InitRequiredDevices(std::set<std::string> devices) {
+-    if (!block_dev_init_.InitDeviceMapper()) {
++    if ((IsDmLinearEnabled() || need_dm_verity_) && !block_dev_init_.InitDeviceMapper()) {
+         return false;
+     }
+     if (devices.empty()) {
+@@ -418,14 +418,14 @@ FirstStageMount::FirstStageMount(Fstab fstab)
+ }
+ 
+ bool FirstStageMount::GetDmVerityDevices(std::set<std::string>* devices) {
+-    bool need_dm_verity = false;
++    need_dm_verity_ = false;
+ 
+     std::set<std::string> logical_partitions;
+ 
+     // fstab_rec->blk_device has A/B suffix.
+     for (const auto& fstab_entry : fstab_) {
+         if (fstab_entry.fs_mgr_flags.avb) {
+-            need_dm_verity = true;
++            need_dm_verity_ = true;
+         }
+         // Skip pseudo filesystems.
+         if (fstab_entry.fs_type == "overlay") {
+@@ -445,7 +445,7 @@ bool FirstStageMount::GetDmVerityDevices(std::set<std::string>* devices) {
+ 
+     // Any partitions needed for verifying the partitions used in first stage mount, e.g. vbmeta
+     // must be provided as vbmeta_partitions.
+-    if (need_dm_verity) {
++    if (need_dm_verity_) {
+         if (vbmeta_partitions_.empty()) {
+             LOG(ERROR) << "Missing vbmeta partitions";
+             return false;
+diff --git a/init/first_stage_mount.h b/init/first_stage_mount.h
+index 495bbdec7..9a1d42e25 100644
+--- a/init/first_stage_mount.h
++++ b/init/first_stage_mount.h
+@@ -79,6 +79,7 @@ class FirstStageMount {
+ 
+     std::vector<std::string> vbmeta_partitions_;
+     AvbUniquePtr avb_handle_;
++    bool need_dm_verity_ = false;
+ };
+ 
+ void SetInitAvbVersionInRecovery();
+diff --git a/init/service.cpp b/init/service.cpp
+index e76128564..f7053618a 100644
+--- a/init/service.cpp
++++ b/init/service.cpp
+@@ -758,12 +758,15 @@ Result<void> Service::Start() {
+                          limit_percent_ != -1 || !limit_property_.empty();
+         errno = -createProcessGroup(uid(), pid_, use_memcg);
+         if (errno != 0) {
++            PLOG(ERROR) << "createProcessGroup(" << uid() << ", " << pid_ <<  ") failed for service '" << name_ << "'";
++#if 0
+             Result<void> result = cgroups_activated.Write(kActivatingCgroupsFailed);
+             if (!result.ok()) {
+                 return Error() << "Sending notification failed: " << result.error();
+             }
+             return Error() << "createProcessGroup(" << uid() << ", " << pid_ << ", " << use_memcg
+                            << ") failed for service '" << name_ << "': " << strerror(errno);
++#endif
+         }
+ 
+         // When the blkio controller is mounted in the v1 hierarchy, NormalIoPriority is
+diff --git a/init/uevent_listener.cpp b/init/uevent_listener.cpp
+index 350268f74..a608153a3 100644
+--- a/init/uevent_listener.cpp
++++ b/init/uevent_listener.cpp
+@@ -155,7 +155,8 @@ ListenerAction UeventListener::RegenerateUeventsForDir(DIR* d,
+ 
+     dirent* de;
+     while ((de = readdir(d)) != nullptr) {
+-        if (de->d_type != DT_DIR || de->d_name[0] == '.') continue;
++        if (de->d_name[0] == '.') continue;
++        if (de->d_type != DT_DIR && de->d_type != DT_UNKNOWN) continue;
+ 
+         fd = openat(dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+         if (fd < 0) continue;
+diff --git a/libcutils/iosched_policy.cpp b/libcutils/iosched_policy.cpp
+index f7c724da9..2cb0a6319 100644
+--- a/libcutils/iosched_policy.cpp
++++ b/libcutils/iosched_policy.cpp
+@@ -15,6 +15,7 @@
+ */
+ 
+ #include <cutils/iosched_policy.h>
++#include <processgroup/sched_policy.h>
+ 
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -31,6 +32,19 @@
+ #define __android_unused __attribute__((__unused__))
+ #endif
+ 
++extern "C" __attribute__((weak)) int set_sched_policy(int, SchedPolicy) {
++    return 0;
++}
++
++extern "C" __attribute__((weak)) int get_sched_policy(int, SchedPolicy* policy) {
++    if (policy) *policy = SP_SYSTEM_DEFAULT;
++    return 0;
++}
++
++extern "C" __attribute__((weak)) int set_cpuset_policy(int, SchedPolicy) {
++    return 0;
++}
++
+ int android_set_ioprio(int pid __android_unused, IoSchedClass clazz __android_unused, int ioprio __android_unused) {
+ #if defined(__ANDROID__)
+     if (syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, pid, ioprio | (clazz << IOPRIO_CLASS_SHIFT))) {
+diff --git a/libprocessgroup/processgroup.cpp b/libprocessgroup/processgroup.cpp
+index 7648c2109..66bd8e226 100644
+--- a/libprocessgroup/processgroup.cpp
++++ b/libprocessgroup/processgroup.cpp
+@@ -699,7 +699,8 @@ static int createProcessGroupInternal(uid_t uid, pid_t initialPid, std::string c
+     int ret = 0;
+ 
+     if (stat(cgroup.c_str(), &cgroup_stat) < 0) {
+-        PLOG(ERROR) << "Failed to get stats for " << cgroup;
++        PLOG(WARNING) << "Failed to get stats for " << cgroup << ", ignoring on legacy kernel";
++        return 0;
+     } else {
+         cgroup_mode = cgroup_stat.st_mode;
+         cgroup_uid = cgroup_stat.st_uid;
+@@ -707,8 +708,8 @@ static int createProcessGroupInternal(uid_t uid, pid_t initialPid, std::string c
+     }
+ 
+     if (!MkdirAndChown(uid_path, cgroup_mode, cgroup_uid, cgroup_gid)) {
+-        PLOG(ERROR) << "Failed to make and chown " << uid_path;
+-        return -errno;
++        PLOG(WARNING) << "Failed to make and chown " << uid_path << ", ignoring on legacy kernel";
++        return 0;
+     }
+     if (activate_controllers) {
+         if (!CgroupMap::GetInstance().ActivateControllers(uid_path)) {
+diff --git a/libsystem/include/system/camera.h b/libsystem/include/system/camera.h
+index 2ca90c395..8fe7a9fae 100644
+--- a/libsystem/include/system/camera.h
++++ b/libsystem/include/system/camera.h
+@@ -88,6 +88,10 @@ enum {
+     // Notify on autofocus start and stop. This is useful in continuous
+     // autofocus - FOCUS_MODE_CONTINUOUS_VIDEO and FOCUS_MODE_CONTINUOUS_PICTURE.
+     CAMERA_MSG_FOCUS_MOVE = 0x0800,       // notifyCallback
++    CAMERA_MSG_VENDOR_START = 0x1000,
++    CAMERA_MSG_STATS_DATA = CAMERA_MSG_VENDOR_START,
++    CAMERA_MSG_META_DATA = 0x2000,
++    CAMERA_MSG_VENDOR_END = 0x8000,
+     CAMERA_MSG_ALL_MSGS = 0xFFFF
+ };
+ 
+@@ -189,7 +193,18 @@ enum {
+      * IMPLEMENTATION_DEFINED, then HALv3 devices will use gralloc usage flags
+      * of SW_READ_OFTEN.
+      */
+-    CAMERA_CMD_SET_VIDEO_FORMAT = 11
++    CAMERA_CMD_SET_VIDEO_FORMAT = 11,
++
++    CAMERA_CMD_VENDOR_START = 20,
++    CAMERA_CMD_HISTOGRAM_ON = CAMERA_CMD_VENDOR_START,
++    CAMERA_CMD_HISTOGRAM_OFF = CAMERA_CMD_VENDOR_START + 1,
++    CAMERA_CMD_HISTOGRAM_SEND_DATA  = CAMERA_CMD_VENDOR_START + 2,
++    CAMERA_CMD_LONGSHOT_ON = CAMERA_CMD_VENDOR_START + 3,
++    CAMERA_CMD_LONGSHOT_OFF = CAMERA_CMD_VENDOR_START + 4,
++    CAMERA_CMD_STOP_LONGSHOT = CAMERA_CMD_VENDOR_START + 5,
++    CAMERA_CMD_METADATA_ON = CAMERA_CMD_VENDOR_START + 6,
++    CAMERA_CMD_METADATA_OFF = CAMERA_CMD_VENDOR_START + 7,
++    CAMERA_CMD_VENDOR_END = 200,
+ };
+ 
+ /** camera fatal errors */
+@@ -287,6 +302,16 @@ typedef struct camera_face {
+ 
+ } camera_face_t;
+ 
++/**
++ * The information of a data type received in a camera frame.
++ */
++typedef enum {
++    /** Data buffer */
++    CAMERA_FRAME_DATA_BUF = 0x000,
++    /** File descriptor */
++    CAMERA_FRAME_DATA_FD = 0x100
++} camera_frame_data_type_t;
++
+ /**
+  * The metadata of the frame data.
+  */
+diff --git a/rootdir/init.rc b/rootdir/init.rc
+index 56024b939..e699a0842 100644
+--- a/rootdir/init.rc
++++ b/rootdir/init.rc
+@@ -1263,6 +1263,8 @@ on boot
+     class_start hal
+ 
+     class_start core
++    class_start main
++    class_start late_start
+ 
+ on boot && property:ro.debuggable=1
+     write /dev/sys/fs/by-name/userdata/iostat_period_ms 1000

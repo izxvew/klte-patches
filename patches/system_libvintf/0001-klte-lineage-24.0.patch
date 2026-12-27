@@ -1,0 +1,18 @@
+diff --git a/KernelConfigs.cpp b/KernelConfigs.cpp
+index 34dbdd3..a2ba816 100644
+--- a/KernelConfigs.cpp
++++ b/KernelConfigs.cpp
+@@ -45,8 +45,11 @@ status_t LoadKernelConfigs(std::map<std::string, std::string>* configs) {
+     vintf::KernelConfigParser parser;
+     gzFile f = gzopen("/proc/config.gz", "rb");
+     if (f == NULL) {
+-        LOG(ERROR) << "Could not open /proc/config.gz: " << errno;
+-        return -errno;
++        LOG(WARNING) << "Could not open /proc/config.gz: " << errno << " (legacy kernel without IKCONFIG)";
++        if (configs != nullptr) {
++            configs->clear();
++        }
++        return OK;
+     }
+ 
+     char buf[BUFFER_SIZE];

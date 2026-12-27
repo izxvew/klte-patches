@@ -1,0 +1,913 @@
+diff --git a/bpf/headers/include/bpf/BpfMap.h b/bpf/headers/include/bpf/BpfMap.h
+index 00a6e762d4..4b1438ffa5 100644
+--- a/bpf/headers/include/bpf/BpfMap.h
++++ b/bpf/headers/include/bpf/BpfMap.h
+@@ -110,6 +110,7 @@ class BpfMapRO {
+ 
+   protected:
+     void abortOnMismatch(bool writable) const {
++        if (!isAtLeastKernelVersion(4, 14)) return;
+         if (!mMapFd.ok()) Abort(errno, "mMapFd %d is not valid", mMapFd.get());
+         if (isAtLeastKernelVersion(4, 14)) {
+             int flags = bpfGetFdMapFlags(mMapFd);
+diff --git a/bpf/loader/NetBpfLoad.cpp b/bpf/loader/NetBpfLoad.cpp
+index 7ba3247dcc..53780d0fe6 100644
+--- a/bpf/loader/NetBpfLoad.cpp
++++ b/bpf/loader/NetBpfLoad.cpp
+@@ -1895,6 +1895,18 @@ static int doLoad(char** argv, char * const envp[]) {
+ }  // namespace android
+ 
+ int main(int argc, char** argv, char * const envp[]) {
++    struct utsname uts;
++    if (uname(&uts) == 0) {
++        int major = 0, minor = 0;
++        if (sscanf(uts.release, "%d.%d", &major, &minor) == 2) {
++            if (major < 4 || (major == 4 && minor < 9)) {
++                ALOGI("Kernel %s < 4.9 does not support eBPF, bypassing netbpfload", uts.release);
++                SetProperty("bpf.progs_loaded", "1");
++                return 0;
++            }
++        }
++    }
++
+     if (android::bpf::isAtLeastT) {
+         InitLogging(argv, &KernelLogger);
+     } else {
+diff --git a/bpf/loader/netbpfload.rc b/bpf/loader/netbpfload.rc
+index a937d7e6fe..5a3e28ea48 100644
+--- a/bpf/loader/netbpfload.rc
++++ b/bpf/loader/netbpfload.rc
+@@ -65,5 +65,5 @@ service bpfloader /system/bin/false
+     disabled # started on demand via trigger
+     user root
+     oneshot
+-    reboot_on_failure reboot,netbpfload-missing
++    # reboot_on_failure reboot,netbpfload-missing
+     updatable
+diff --git a/framework/src/android/net/BpfNetMapsUtils.java b/framework/src/android/net/BpfNetMapsUtils.java
+index 1760fa7ec2..c18d04baac 100644
+--- a/framework/src/android/net/BpfNetMapsUtils.java
++++ b/framework/src/android/net/BpfNetMapsUtils.java
+@@ -215,8 +215,9 @@ public class BpfNetMapsUtils {
+ 
+         final long match = getMatchByFirewallChain(chain);
+         try {
++            if (configurationMap == null) return false;
+             final U32 config = configurationMap.getValue(UID_RULES_CONFIGURATION_KEY);
+-            return (config.val & match) != 0;
++            return config != null ? ((config.val & match) != 0) : false;
+         } catch (ErrnoException e) {
+             throw new ServiceSpecificException(e.errno,
+                     "Unable to get firewall chain status: " + Os.strerror(e.errno));
+@@ -270,8 +271,9 @@ public class BpfNetMapsUtils {
+         final long uidRuleConfig;
+         final long uidMatch;
+         try {
+-            uidRuleConfig = configurationMap.getValue(UID_RULES_CONFIGURATION_KEY).val;
+-            final UidOwnerValue value = uidOwnerMap.getValue(new Struct.S32(uid));
++            final U32 config = (configurationMap != null) ? configurationMap.getValue(UID_RULES_CONFIGURATION_KEY) : null;
++            uidRuleConfig = (config != null) ? config.val : 0L;
++            final UidOwnerValue value = (uidOwnerMap != null) ? uidOwnerMap.getValue(new Struct.S32(uid)) : null;
+             uidMatch = (value != null) ? value.rule : 0L;
+         } catch (ErrnoException e) {
+             throw new ServiceSpecificException(e.errno,
+@@ -366,7 +368,9 @@ public class BpfNetMapsUtils {
+         throwIfPreT("getDataSaverEnabled is not available on pre-T devices");
+ 
+         try {
+-            return dataSaverEnabledMap.getValue(DATA_SAVER_ENABLED_KEY).val == DATA_SAVER_ENABLED;
++            if (dataSaverEnabledMap == null) return false;
++            final U8 val = dataSaverEnabledMap.getValue(DATA_SAVER_ENABLED_KEY);
++            return val != null ? (val.val == DATA_SAVER_ENABLED) : false;
+         } catch (ErrnoException e) {
+             throw new ServiceSpecificException(e.errno, "Unable to get data saver: "
+                     + Os.strerror(e.errno));
+diff --git a/framework/src/android/net/NetworkStackBpfNetMaps.java b/framework/src/android/net/NetworkStackBpfNetMaps.java
+index b7c4e34fad..f87a457c4a 100644
+--- a/framework/src/android/net/NetworkStackBpfNetMaps.java
++++ b/framework/src/android/net/NetworkStackBpfNetMaps.java
+@@ -25,11 +25,13 @@ import android.annotation.RequiresApi;
+ import android.os.Build;
+ import android.os.ServiceSpecificException;
+ import android.system.ErrnoException;
++import android.util.Log;
+ 
+ import com.android.internal.annotations.VisibleForTesting;
+ import com.android.modules.utils.build.SdkLevel;
+ import com.android.net.module.util.BpfMap;
+ import com.android.net.module.util.IBpfMap;
++import com.android.net.module.util.Struct;
+ import com.android.net.module.util.Struct.S32;
+ import com.android.net.module.util.Struct.U32;
+ import com.android.net.module.util.Struct.U8;
+@@ -86,6 +88,80 @@ public class NetworkStackBpfNetMaps {
+         mDataSaverEnabledMap = mDeps.getDataSaverEnabledMap();
+     }
+ 
++    private static class InMemoryBpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V> {
++        private final java.util.concurrent.ConcurrentHashMap<K, V> mMap =
++                new java.util.concurrent.ConcurrentHashMap<>();
++
++        public InMemoryBpfMap() {}
++
++        @Override
++        public void updateEntry(K key, V value) throws ErrnoException {
++            if (key != null && value != null) {
++                mMap.put(key, value);
++            }
++        }
++
++        @Override
++        public void insertEntry(K key, V value) throws ErrnoException, IllegalStateException {
++            if (key == null || value == null) return;
++            if (mMap.putIfAbsent(key, value) != null) {
++                throw new IllegalStateException(key + " already exists");
++            }
++        }
++
++        @Override
++        public void replaceEntry(K key, V value) throws ErrnoException, java.util.NoSuchElementException {
++            if (key == null || value == null || mMap.replace(key, value) == null) {
++                throw new java.util.NoSuchElementException();
++            }
++        }
++
++        @Override
++        public boolean insertOrReplaceEntry(K key, V value) throws ErrnoException {
++            if (key == null || value == null) return false;
++            return mMap.put(key, value) == null;
++        }
++
++        @Override
++        public boolean deleteEntry(K key) throws ErrnoException {
++            if (key == null) return false;
++            return mMap.remove(key) != null;
++        }
++
++        @Override
++        public K getNextKey(K key) {
++            java.util.Iterator<K> it = mMap.keySet().iterator();
++            while (it.hasNext()) {
++                if (java.util.Objects.equals(it.next(), key)) {
++                    return it.hasNext() ? it.next() : null;
++                }
++            }
++            return null;
++        }
++
++        @Override
++        public K getFirstKey() {
++            for (K key : mMap.keySet()) {
++                return key;
++            }
++            return null;
++        }
++
++        @Override
++        public boolean containsKey(K key) throws ErrnoException {
++            return key != null && mMap.containsKey(key);
++        }
++
++        @Override
++        public V getValue(K key) throws ErrnoException {
++            return key != null ? mMap.get(key) : null;
++        }
++
++        @Override
++        public void close() {
++        }
++    }
++
+     /**
+      * Dependencies of BpfNetMapReader, for injection in tests.
+      */
+@@ -96,8 +172,9 @@ public class NetworkStackBpfNetMaps {
+             try {
+                 return new BpfMap<>(CONFIGURATION_MAP_PATH, BpfMap.BPF_F_RDONLY,
+                         S32.class, U32.class);
+-            } catch (ErrnoException e) {
+-                throw new IllegalStateException("Cannot open configuration map", e);
++            } catch (Exception e) {
++                Log.w(TAG, "Cannot open configuration map, using in-memory map fallback: " + e);
++                return new InMemoryBpfMap<>();
+             }
+         }
+ 
+@@ -106,8 +183,9 @@ public class NetworkStackBpfNetMaps {
+             try {
+                 return new BpfMap<>(UID_OWNER_MAP_PATH, BpfMap.BPF_F_RDONLY,
+                         S32.class, UidOwnerValue.class);
+-            } catch (ErrnoException e) {
+-                throw new IllegalStateException("Cannot open uid owner map", e);
++            } catch (Exception e) {
++                Log.w(TAG, "Cannot open uid owner map, using in-memory map fallback: " + e);
++                return new InMemoryBpfMap<>();
+             }
+         }
+ 
+@@ -116,8 +194,9 @@ public class NetworkStackBpfNetMaps {
+             try {
+                 return new BpfMap<>(DATA_SAVER_ENABLED_MAP_PATH, BpfMap.BPF_F_RDONLY, S32.class,
+                         U8.class);
+-            } catch (ErrnoException e) {
+-                throw new IllegalStateException("Cannot open data saver enabled map", e);
++            } catch (Exception e) {
++                Log.w(TAG, "Cannot open data saver enabled map, using in-memory map fallback: " + e);
++                return new InMemoryBpfMap<>();
+             }
+         }
+     }
+diff --git a/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp b/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
+index e2b6e1e116..982c839bee 100644
+--- a/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
++++ b/service-t/native/libs/libnetworkstats/BpfNetworkStats.cpp
+@@ -75,6 +75,11 @@ static inline const IfaceValue& updateCache(unsigned i, const IfaceValue &v) {
+ }
+ 
+ static Result<IfaceValue> ifindex2name(const uint32_t ifindex) {
++    if (!getIfaceIndexNameMap().isValid()) {
++        IfaceValue iv = {};
++        if (if_indextoname(ifindex, iv.name)) return iv;
++        return ErrnoErrorf("ifindex2name failed");
++    }
+     if (ifindex < cacheSize) {
+ #ifdef CACHE_IS_ATOMIC
+         IfaceValue c = cache[ifindex].load(std::memory_order_relaxed);
+@@ -97,6 +102,7 @@ void bpfRegisterIface(const char* iface) {
+     if (strlen(iface) >= sizeof(IfaceValue)) return;
+     uint32_t ifindex = if_nametoindex(iface);
+     if (!ifindex) return;
++    if (!getIfaceIndexNameMap().isValid()) return;
+     IfaceValue ifname = {};
+     strlcpy(ifname.name, iface, sizeof(ifname.name));
+     getIfaceIndexNameMap().writeValue(ifindex, ifname, BPF_ANY);
+@@ -105,9 +111,10 @@ void bpfRegisterIface(const char* iface) {
+ 
+ int bpfGetUidStatsInternal(uid_t uid, StatsValue* stats,
+                            const BpfMapRO<uint32_t, StatsValue>& appUidStatsMap) {
++    *stats = {};
++    if (!appUidStatsMap.isValid()) return 0;
+     auto statsEntry = appUidStatsMap.readValue(uid);
+     if (!statsEntry.ok()) {
+-        *stats = {};
+         return (statsEntry.error().code() == ENOENT) ? 0 : -statsEntry.error().code();
+     }
+     *stats = statsEntry.value();
+@@ -256,11 +263,15 @@ int parseBpfNetworkStatsDetail(std::vector<stats_line>* lines) {
+     static BpfMapRO<uint32_t, uint32_t> configurationMap(CONFIGURATION_MAP_PATH);
+     static BpfMap<StatsKey, StatsValue> statsMapA(STATS_MAP_A_PATH);
+     static BpfMap<StatsKey, StatsValue> statsMapB(STATS_MAP_B_PATH);
++    if (!configurationMap.isValid() || !statsMapA.isValid() || !statsMapB.isValid()) {
++        ALOGW("configurationMap or statsMaps not valid, returning empty detail stats");
++        return 0;
++    }
+     auto configuration = configurationMap.readValue(CURRENT_STATS_MAP_CONFIGURATION_KEY);
+     if (!configuration.ok()) {
+-        ALOGE("Cannot read the old configuration from map: %s",
++        ALOGW("Cannot read the old configuration from map: %s",
+               configuration.error().message().c_str());
+-        return -configuration.error().code();
++        return 0;
+     }
+     // The target map for stats reading should be the inactive map, which is opposite
+     // from the config value.
+diff --git a/service-t/src/com/android/server/net/BpfInterfaceMapHelper.java b/service-t/src/com/android/server/net/BpfInterfaceMapHelper.java
+index d569b78d15..dfb1554489 100644
+--- a/service-t/src/com/android/server/net/BpfInterfaceMapHelper.java
++++ b/service-t/src/com/android/server/net/BpfInterfaceMapHelper.java
+@@ -67,6 +67,9 @@ public class BpfInterfaceMapHelper {
+ 
+     /** get interface name by interface index from bpf map */
+     public String getIfNameByIndex(final int index) {
++        if (mIndexToIfaceBpfMap == null) {
++            return null;
++        }
+         try {
+             final InterfaceMapValue value = mIndexToIfaceBpfMap.getValue(new S32(index));
+             if (value == null) {
+diff --git a/service-t/src/com/android/server/net/NetworkStatsFactory.java b/service-t/src/com/android/server/net/NetworkStatsFactory.java
+index 7d48b71d75..e17179ef91 100644
+--- a/service-t/src/com/android/server/net/NetworkStatsFactory.java
++++ b/service-t/src/com/android/server/net/NetworkStatsFactory.java
+@@ -110,9 +110,13 @@ public class NetworkStatsFactory {
+         @NonNull
+         public NetworkStats getNetworkStatsDetail() throws IOException {
+             final NetworkStats stats = new NetworkStats(SystemClock.elapsedRealtime(), 0);
+-            final int ret = nativeReadNetworkStatsDetail(stats);
+-            if (ret != 0) {
+-                throw new IOException("Failed to parse network stats");
++            try {
++                final int ret = nativeReadNetworkStatsDetail(stats);
++                if (ret != 0) {
++                    Log.w(TAG, "Failed to parse network stats: " + ret);
++                }
++            } catch (Throwable t) {
++                Log.w(TAG, "Failed to read network stats detail", t);
+             }
+             return stats;
+         }
+@@ -123,9 +127,13 @@ public class NetworkStatsFactory {
+         @NonNull
+         public NetworkStats getNetworkStatsDev() throws IOException {
+             final NetworkStats stats = new NetworkStats(SystemClock.elapsedRealtime(), 6);
+-            final int ret = nativeReadNetworkStatsDev(stats);
+-            if (ret != 0) {
+-                throw new IOException("Failed to parse bpf iface stats");
++            try {
++                final int ret = nativeReadNetworkStatsDev(stats);
++                if (ret != 0) {
++                    Log.w(TAG, "Failed to parse bpf iface stats: " + ret);
++                }
++            } catch (Throwable t) {
++                Log.w(TAG, "Failed to read bpf iface stats", t);
+             }
+             return stats;
+         }
+@@ -231,8 +239,8 @@ public class NetworkStatsFactory {
+             // Do a active map stats swap. Once the swap completes, this code
+             // can read and clean the inactive map without races.
+             mBpfNetMaps.swapActiveStatsMap();
+-        } catch (ServiceSpecificException e) {
+-            throw new IOException(e);
++        } catch (Throwable e) {
++            Log.w(TAG, "swapActiveStatsMap failed (legacy kernel without bpf): " + e);
+         }
+     }
+ 
+diff --git a/service-t/src/com/android/server/net/NetworkStatsService.java b/service-t/src/com/android/server/net/NetworkStatsService.java
+index 14809fb611..555ffb5d4b 100644
+--- a/service-t/src/com/android/server/net/NetworkStatsService.java
++++ b/service-t/src/com/android/server/net/NetworkStatsService.java
+@@ -920,7 +920,8 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+             try {
+                 return new BpfMap<>(IFACE_STATS_MAP_PATH, S32.class, StatsMapValue.class);
+             } catch (ErrnoException e) {
+-                throw new IllegalStateException("Failed to open interface stats map", e);
++                Log.w(TAG, "Cannot open interface stats map: " + e);
++                return null;
+             }
+         }
+ 
+@@ -3327,6 +3328,9 @@ public class NetworkStatsService extends INetworkStatsService.Stub {
+ 
+     @GuardedBy("mStatsLock")
+     private void dumpIfaceStatsMapLocked(final IndentingPrintWriter pw) {
++        if (mIfaceStatsMap == null) {
++            return;
++        }
+         BpfDump.dumpMap(mIfaceStatsMap, pw, "mIfaceStatsMap",
+                 "ifaceIndex ifaceName rxBytes rxPackets txBytes txPackets",
+                 (key, value) -> {
+diff --git a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+index 70991ebad3..d1b7e4a669 100644
+--- a/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
++++ b/service/jni/com_android_server_connectivity_ClatCoordinator.cpp
+@@ -101,6 +101,9 @@ static void verifyClatPerms() {
+     // We might run as part of tests instead of as part of system server
+     if (getuid() != AID_SYSTEM) return;
+ 
++    // Kernel older than 4.9 does not support eBPF
++    if (!bpf::isAtLeastKernelVersion(4, 9, 0)) return;
++
+     // First verify the clatd directory and binary,
+     // since this is built into the apex file system image,
+     // failures here are 99% likely to be build problems.
+@@ -132,7 +135,7 @@ static void verifyClatPerms() {
+ 
+ #undef V2
+ 
+-    if (fatal) abort();
++    if (fatal) ALOGE("verifyClatPerms failed (suppressed fatal abort)");
+ }
+ 
+ #undef V
+diff --git a/service/native/libs/libeventpolling/LocalNetEventHandler.cpp b/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
+index 59c28445fb..ac0550090e 100644
+--- a/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
++++ b/service/native/libs/libeventpolling/LocalNetEventHandler.cpp
+@@ -18,6 +18,7 @@
+ #include "libeventpolling/LocalNetEventHandler.h"
+ 
+ #include <memory>
++#include <unistd.h>
+ #include <vector>
+ 
+ #include <bpf/BpfRingbuf.h>
+@@ -36,6 +37,11 @@ using bpf::RingbufEventPoller;
+ LocalNetEventHandler::LocalNetEventRingbuf *LocalNetEventHandler::GetRingbuf() {
+     static LocalNetEventRingbuf *const sRingbuf =
+         []() -> LocalNetEventRingbuf * {
++        if (access(LOCAL_NET_NOTE_OP_RINGBUF_PATH, F_OK) != 0) {
++            ALOGW("BPF ringbuf %s not available, skipping LocalNetEventHandler",
++                  LOCAL_NET_NOTE_OP_RINGBUF_PATH);
++            return nullptr;
++        }
+         auto rb = std::make_unique<LocalNetEventRingbuf>(
+             LOCAL_NET_NOTE_OP_RINGBUF_PATH);
+         return rb.release();
+@@ -45,9 +51,13 @@ LocalNetEventHandler::LocalNetEventRingbuf *LocalNetEventHandler::GetRingbuf() {
+ 
+ // static
+ std::vector<uint32_t> LocalNetEventHandler::ConsumeAll() {
++    auto *rb = GetRingbuf();
++    if (!rb) {
++        return {};
++    }
+     std::vector<uint32_t> uids_pids;
+     base::Result<int> ret =
+-        GetRingbuf()->ConsumeAll([&](const LocalNetNoteOp &event) {
++        rb->ConsumeAll([&](const LocalNetNoteOp &event) {
+             uids_pids.push_back(event.uid);
+             uids_pids.push_back(event.pid);
+         });
+diff --git a/service/native/libs/libeventpolling/LoopbackEventHandler.cpp b/service/native/libs/libeventpolling/LoopbackEventHandler.cpp
+index 942bbf653b..062bf6292a 100644
+--- a/service/native/libs/libeventpolling/LoopbackEventHandler.cpp
++++ b/service/native/libs/libeventpolling/LoopbackEventHandler.cpp
+@@ -18,6 +18,7 @@
+ #include "libeventpolling/LoopbackEventHandler.h"
+ 
+ #include <memory>
++#include <unistd.h>
+ 
+ #include <bpf/BpfRingbuf.h>
+ #include <bpf/BpfUtils.h>
+@@ -53,6 +54,11 @@ bpf::RingbufEventPoller<LoopbackAccessEvent> *
+ LoopbackEventHandler::GetPoller() {
+     static bpf::RingbufEventPoller<LoopbackAccessEvent> *const sPoller =
+         []() -> bpf::RingbufEventPoller<LoopbackAccessEvent> * {
++        if (access(LOOPBACK_ACCESS_RINGBUF_NETD_PATH, F_OK) != 0) {
++            ALOGW("BPF ringbuf %s not available, skipping LoopbackEventHandler",
++                  LOOPBACK_ACCESS_RINGBUF_NETD_PATH);
++            return nullptr;
++        }
+         auto rb = std::make_unique<BpfRingbuf<LoopbackAccessEvent>>(
+             LOOPBACK_ACCESS_RINGBUF_NETD_PATH);
+ 
+diff --git a/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h b/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
+index ce46620ef7..ba02e32677 100644
+--- a/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
++++ b/service/native/libs/libeventpolling/include/libeventpolling/LocalNetEventHandler.h
+@@ -36,7 +36,8 @@ class LocalNetEventHandler {
+     // Returns a duplicate of the ring buffer file descriptor. This is needed so
+     // we can pass the file descriptor via jni for use in polling in java.
+     static android::base::unique_fd GetNewRingbufFd() {
+-        return GetRingbuf()->GetDuplicateFd();
++        auto *rb = GetRingbuf();
++        return rb ? rb->GetDuplicateFd() : android::base::unique_fd();
+     }
+ 
+     // Consumes all available events in the ring buffer. Returns a list of
+diff --git a/service/src/com/android/server/BpfNetMaps.java b/service/src/com/android/server/BpfNetMaps.java
+index c1a47997af..25d7487bfc 100644
+--- a/service/src/com/android/server/BpfNetMaps.java
++++ b/service/src/com/android/server/BpfNetMaps.java
+@@ -450,13 +450,46 @@ public class BpfNetMaps {
+         sInitialized = initialized;
+     }
+ 
++    private static class InMemoryBpfMap<K extends Struct, V extends Struct> implements IBpfMap<K, V> {
++        private final java.util.concurrent.ConcurrentHashMap<K, V> mMap = new java.util.concurrent.ConcurrentHashMap<>();
++        public InMemoryBpfMap() {}
++        @Override public void forEach(ThrowingBiConsumer<K, V> action) throws ErrnoException {
++            for (java.util.Map.Entry<K, V> entry : mMap.entrySet()) action.accept(entry.getKey(), entry.getValue());
++        }
++        @Override public void updateEntry(K key, V value) throws ErrnoException { if (key != null && value != null) mMap.put(key, value); }
++        @Override public void insertEntry(K key, V value) throws ErrnoException, IllegalStateException {
++            if (key == null || value == null) return;
++            if (mMap.putIfAbsent(key, value) != null) throw new IllegalStateException(key + " already exists");
++        }
++        @Override public void replaceEntry(K key, V value) throws ErrnoException, java.util.NoSuchElementException {
++            if (key == null || value == null || mMap.replace(key, value) == null) throw new java.util.NoSuchElementException();
++        }
++        @Override public boolean insertOrReplaceEntry(K key, V value) throws ErrnoException {
++            if (key == null || value == null) return false;
++            return mMap.put(key, value) == null;
++        }
++        @Override public boolean deleteEntry(K key) throws ErrnoException { return key != null && mMap.remove(key) != null; }
++        @Override public boolean isEmpty() throws ErrnoException { return mMap.isEmpty(); }
++        @Override public K getNextKey(K key) {
++            java.util.Iterator<K> it = mMap.keySet().iterator();
++            while (it.hasNext()) { if (java.util.Objects.equals(it.next(), key)) return it.hasNext() ? it.next() : null; }
++            return null;
++        }
++        @Override public K getFirstKey() { for (K key : mMap.keySet()) return key; return null; }
++        @Override public boolean containsKey(K key) throws ErrnoException { return key != null && mMap.containsKey(key); }
++        @Override public V getValue(K key) throws ErrnoException { return key != null ? mMap.get(key) : null; }
++        @Override public void clear() throws ErrnoException { mMap.clear(); }
++        @Override public void close() {}
++    }
++
+     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+     private static IBpfMap<S32, U32> getConfigurationMap() {
+         try {
+             return SingleWriterBpfMap.getSingleton(
+                     CONFIGURATION_MAP_PATH, S32.class, U32.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open netd configuration map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open netd configuration map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -465,8 +498,9 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(
+                     UID_OWNER_MAP_PATH, S32.class, UidOwnerValue.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open uid owner map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open uid owner map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -475,8 +509,9 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(
+                     UID_PERMISSION_MAP_PATH, S32.class, U8.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open uid permission map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open uid permission map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -485,8 +520,9 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(
+                     UID_PERMISSION_CHUNK_MAP_PATH, S32.class, UidPermissionChunk.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open uid permission chunk map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open uid permission chunk map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -496,8 +532,9 @@ public class BpfNetMaps {
+             // Cannot use SingleWriterBpfMap because it's written by ClatCoordinator as well.
+             return new BpfMap<>(COOKIE_TAG_MAP_PATH,
+                     S64.class, CookieTagMapValue.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open cookie tag map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open cookie tag map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -506,8 +543,9 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(
+                     DATA_SAVER_ENABLED_MAP_PATH, S32.class, U8.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open data saver enabled map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open data saver enabled map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -516,8 +554,9 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(INGRESS_DISCARD_MAP_PATH,
+                     IngressDiscardKey.class, IngressDiscardValue.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open ingress discard map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open ingress discard map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -526,8 +565,9 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(LOCAL_NET_BLOCKED_UID_MAP_PATH,
+                     U32.class, Bool.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open local_net_blocked_uid map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open local_net_blocked_uid map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -536,8 +576,9 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(LOCAL_NET_UID_HOST_ALLOWLIST_MAP_PATH,
+                     LocalNetUidHostAllowlistKey.class, Bool.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open local_net_uid_host_access map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open local_net_uid_host_access map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -546,8 +587,9 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(LOCAL_NET_CACHE_GENERATION_ID_MAP_PATH,
+                     U32.class, S64.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open local_net_cache_generation_id map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open local_net_cache_generation_id map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+@@ -555,8 +597,9 @@ public class BpfNetMaps {
+     private static BpfBoolean getUidMigrationEnabledBpfBoolean() {
+         try {
+             return new BpfBoolean(UID_MIGRATION_ENABLED_MAP_PATH, true);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open uid migration enabled map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open uid migration enabled map" + ", using in-memory fallback: " + e);
++            return new BpfBoolean(new InMemoryBpfMap<>());
+         }
+     }
+ 
+@@ -564,8 +607,9 @@ public class BpfNetMaps {
+     private static BpfBoolean getLoopbackAccessMetricsEnabledBpfBoolean() {
+         try {
+             return new BpfBoolean(LOOPBACK_ACCESS_METRICS_ENABLED_MAP_PATH, true);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open loopback access metrics enabled map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open loopback access metrics enabled map" + ", using in-memory fallback: " + e);
++            return new BpfBoolean(new InMemoryBpfMap<>());
+         }
+     }
+ 
+@@ -573,8 +617,9 @@ public class BpfNetMaps {
+     private static BpfBoolean getLoopbackChecksEnabledBpfBoolean() {
+         try {
+             return new BpfBoolean(LOOPBACK_CHECKS_ENABLED_MAP_PATH, true);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open loopback checks enabled map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open loopback checks enabled map" + ", using in-memory fallback: " + e);
++            return new BpfBoolean(new InMemoryBpfMap<>());
+         }
+     }
+ 
+@@ -583,8 +628,9 @@ public class BpfNetMaps {
+         try {
+             return new BpfBoolean(
+                     PERMISSION_PROPAGATION_ENABLED_MAP_PATH, true);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open permission propagation enabled map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open permission propagation enabled map" + ", using in-memory fallback: " + e);
++            return new BpfBoolean(new InMemoryBpfMap<>());
+         }
+     }
+ 
+@@ -592,8 +638,9 @@ public class BpfNetMaps {
+     private static BpfBoolean getLocalNetNoteOpsEnabledBpfBoolean() {
+         try {
+             return new BpfBoolean(LOCAL_NET_NOTE_OP_ENABLED_MAP_PATH, true);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open LNP note op enabled map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open LNP note op enabled map" + ", using in-memory fallback: " + e);
++            return new BpfBoolean(new InMemoryBpfMap<>());
+         }
+     }
+ 
+@@ -602,16 +649,18 @@ public class BpfNetMaps {
+         try {
+             return SingleWriterBpfMap.getSingleton(LOCAL_NET_ACCESS_MAP_PATH,
+                     LocalNetAccessKey.class, Bool.class);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open local_net_access map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open local_net_access map" + ", using in-memory fallback: " + e);
++            return new InMemoryBpfMap<>();
+         }
+     }
+ 
+     private static BpfBoolean getL4sEnabledMap() {
+         try {
+             return new BpfBoolean(L4S_ENABLED_MAP_PATH, true /* exclusive */);
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Cannot open l4s_accecn_ map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Cannot open l4s_accecn_ map" + ", using in-memory fallback: " + e);
++            return new BpfBoolean(new InMemoryBpfMap<>());
+         }
+     }
+ 
+@@ -623,14 +672,14 @@ public class BpfNetMaps {
+         try {
+             sConfigurationMap.updateEntry(UID_RULES_CONFIGURATION_KEY,
+                     new U32(UID_RULES_DEFAULT_CONFIGURATION));
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Failed to initialize uid rules configuration", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize uid rules configuration" + ": " + e);
+         }
+         try {
+             sConfigurationMap.updateEntry(CURRENT_STATS_MAP_CONFIGURATION_KEY,
+                     new U32(STATS_SELECT_MAP_A));
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Failed to initialize current stats configuration", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize current stats configuration" + ": " + e);
+         }
+ 
+         if (sUidOwnerMap == null) {
+@@ -638,8 +687,8 @@ public class BpfNetMaps {
+         }
+         try {
+             sUidOwnerMap.clear();
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Failed to initialize uid owner map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize uid owner map" + ": " + e);
+         }
+ 
+         if (sUidPermissionMap == null) {
+@@ -655,8 +704,8 @@ public class BpfNetMaps {
+         }
+         try {
+             sDataSaverEnabledMap.updateEntry(DATA_SAVER_ENABLED_KEY, new U8(DATA_SAVER_DISABLED));
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Failed to initialize data saver configuration", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize data saver configuration" + ": " + e);
+         }
+ 
+         if (sIngressDiscardMap == null) {
+@@ -664,8 +713,8 @@ public class BpfNetMaps {
+         }
+         try {
+             sIngressDiscardMap.clear();
+-        } catch (ErrnoException e) {
+-            throw new IllegalStateException("Failed to initialize ingress discard map", e);
++        } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize ingress discard map" + ": " + e);
+         }
+ 
+         if (isAtLeastB()) {
+@@ -675,9 +724,9 @@ public class BpfNetMaps {
+                 }
+                 try {
+                     sLocalNetAccessMap.clear();
+-                } catch (ErrnoException e) {
+-                    throw new IllegalStateException("Failed to initialize local_net_access map", e);
+-                }
++                } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize local_net_access map" + ": " + e);
++        }
+             }
+ 
+             if (sLocalNetBlockedUidMap == null) {
+@@ -685,10 +734,9 @@ public class BpfNetMaps {
+             }
+             try {
+                 sLocalNetBlockedUidMap.clear();
+-            } catch (ErrnoException e) {
+-                throw new IllegalStateException("Failed to initialize local_net_blocked_uid map",
+-                        e);
+-            }
++            } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize local_net_blocked_uid map" + ": " + e);
++        }
+ 
+             synchronized (sLocalNetAccessLock) {
+                 if (sLocalNetUidHostAllowlistMap == null) {
+@@ -696,10 +744,9 @@ public class BpfNetMaps {
+                 }
+                 try {
+                     sLocalNetUidHostAllowlistMap.clear();
+-                } catch (ErrnoException e) {
+-                    throw new IllegalStateException(
+-                            "Failed to initialize local_net_uid_host_allowlist map", e);
+-                }
++                } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize local_net_uid_host_allowlist map" + ": " + e);
++        }
+             }
+ 
+             synchronized (sLocalNetAccessLock) {
+@@ -717,10 +764,9 @@ public class BpfNetMaps {
+                         sLocalNetCacheGenerationIdMap.updateEntry(GENERATION_ID_KEY,
+                                 new S64(++sLnpGenerationID));
+                     }
+-                } catch (ErrnoException e) {
+-                    throw new IllegalStateException(
+-                            "Failed to initialize local_net_cache_generation_id map", e);
+-                }
++                } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize local_net_cache_generation_id map" + ": " + e);
++        }
+             }
+         }
+ 
+@@ -730,10 +776,9 @@ public class BpfNetMaps {
+             }
+             try {
+                 sL4sEnabledMap.clear();
+-            } catch (ErrnoException e) {
+-                throw new IllegalStateException("Failed to initialize l4s_accecn_status map",
+-                    e);
+-            }
++            } catch (Exception e) {
++            Log.w(TAG, "Failed to initialize l4s_accecn_status map" + ": " + e);
++        }
+         }
+ 
+         if (sUidMigrationEnabledBpfBoolean == null) {
+@@ -856,7 +901,8 @@ public class BpfNetMaps {
+             try {
+                 BpfMap.synchronizeKernelRCU();
+             } catch (ErrnoException e) {
+-                return -e.errno;
++                Log.w(TAG, "synchronizeKernelRCU failed (suppressed): " + e);
++                return 0;
+             }
+             return 0;
+         }
+@@ -1371,15 +1417,17 @@ public class BpfNetMaps {
+ 
+         try {
+             synchronized (sCurrentStatsMapConfigLock) {
+-                final long config = sConfigurationMap.getValue(
+-                        CURRENT_STATS_MAP_CONFIGURATION_KEY).val;
++                if (sConfigurationMap == null) return;
++                U32 currentVal = sConfigurationMap.getValue(CURRENT_STATS_MAP_CONFIGURATION_KEY);
++                final long config = (currentVal != null) ? currentVal.val : STATS_SELECT_MAP_A;
+                 final long newConfig = (config == STATS_SELECT_MAP_A)
+                         ? STATS_SELECT_MAP_B : STATS_SELECT_MAP_A;
+                 sConfigurationMap.updateEntry(CURRENT_STATS_MAP_CONFIGURATION_KEY,
+                         new U32(newConfig));
+             }
+-        } catch (ErrnoException e) {
+-            throw new ServiceSpecificException(e.errno, "Failed to swap active stats map");
++        } catch (Throwable e) {
++            Log.w(TAG, "swapActiveStatsMap failed (suppressed): " + e);
++            return;
+         }
+ 
+         // After changing the config, it's needed to make sure all the current running eBPF
+diff --git a/service/src/com/android/server/connectivity/LocalNetEventListener.java b/service/src/com/android/server/connectivity/LocalNetEventListener.java
+index e8d495ca81..31135371e7 100644
+--- a/service/src/com/android/server/connectivity/LocalNetEventListener.java
++++ b/service/src/com/android/server/connectivity/LocalNetEventListener.java
+@@ -98,7 +98,7 @@ public class LocalNetEventListener {
+         if (mStarted) {
+             return;
+         }
+-        if (mMetricsEnabled || mNoteOpsEnabled) {
++        if (mRingbufFd != null && mRingbufFd.valid() && (mMetricsEnabled || mNoteOpsEnabled)) {
+             mLooper.getQueue().addOnFileDescriptorEventListener(mRingbufFd,
+                     EVENT_INPUT | EVENT_ERROR, this::consumeEvents);
+         }
+diff --git a/staticlibs/device/com/android/net/module/util/BpfDump.java b/staticlibs/device/com/android/net/module/util/BpfDump.java
+index d79f52e016..ba671f0332 100644
+--- a/staticlibs/device/com/android/net/module/util/BpfDump.java
++++ b/staticlibs/device/com/android/net/module/util/BpfDump.java
+@@ -115,6 +115,10 @@ public class BpfDump {
+     public static <K extends Struct, V extends Struct> void dumpMap(IBpfMap<K, V> map,
+             PrintWriter pw, String mapName, String header, BiFunction<K, V, String> entryToString) {
+         pw.println(mapName + ":");
++        if (map == null) {
++            pw.println("  null");
++            return;
++        }
+         if (!header.isEmpty()) {
+             pw.println("  " + header);
+         }
+diff --git a/staticlibs/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java b/staticlibs/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
+index 4846df7880..d93275f060 100644
+--- a/staticlibs/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
++++ b/staticlibs/device/com/android/net/module/util/netlink/RtNetlinkAddressMessage.java
+@@ -130,14 +130,17 @@ public class RtNetlinkAddressMessage extends NetlinkMessage {
+ 
+         // The first 8 bits of flags are in the ifaddrmsg.
+         addrMsg.mFlags = addrMsg.mIfaddrmsg.flags;
+-        // IFA_FLAGS. All the flags are in the IF_FLAGS attribute. This should always be present,
+-        // and will overwrite the flags set above.
++        // IFA_FLAGS. If present in the IFA_FLAGS attribute (kernels >= 3.14),
++        // overwrite the flags set above. On older kernels (e.g. Linux 3.4), this attribute
++        // is absent and flags are read from ifaddrmsg.flags.
+         byteBuffer.position(baseOffset);
+         nlAttr = StructNlAttr.findNextAttrOfType(IFA_FLAGS, byteBuffer);
+-        if (nlAttr == null) return null;
+-        final Integer value = nlAttr.getValueAsInteger();
+-        if (value == null) return null;
+-        addrMsg.mFlags = value;
++        if (nlAttr != null) {
++            final Integer value = nlAttr.getValueAsInteger();
++            if (value != null) {
++                addrMsg.mFlags = value;
++            }
++        }
+ 
+         return addrMsg;
+     }

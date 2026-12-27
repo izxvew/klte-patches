@@ -1,0 +1,162 @@
+diff --git a/server/Controllers.cpp b/server/Controllers.cpp
+index 8a2c3be3..18fd04c7 100644
+--- a/server/Controllers.cpp
++++ b/server/Controllers.cpp
+@@ -335,7 +335,8 @@ void Controllers::init() {
+         // As such simply exit netd.  This may crash loop the system, but by failing
+         // to bootup we will trigger rollback and thus this offers us protection against
+         // a mainline update breaking things.
+-        exit(2);
++        // On legacy kernel 3.4 do not exit!
++        // exit(2);
+     }
+     gLog.info("Enabling bandwidth control: %" PRId64 "us", s.getTimeAndResetUs());
+ 
+diff --git a/server/main.cpp b/server/main.cpp
+index be9a1d03..a7323b72 100644
+--- a/server/main.cpp
++++ b/server/main.cpp
+@@ -23,6 +23,7 @@
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#include <sys/utsname.h>
+ #include <sys/wait.h>
+ #include <chrono>
+ #include <cinttypes>
+@@ -89,7 +90,16 @@ void logCallback(const char* msg) {
+     gLog.info(std::string(msg));
+ }
+ 
++static bool isKernelAtLeast4_9() {
++    struct utsname uts;
++    if (uname(&uts) != 0) return false;
++    int major = 0, minor = 0;
++    if (sscanf(uts.release, "%d.%d", &major, &minor) != 2) return false;
++    return (major > 4) || (major == 4 && minor >= 9);
++}
++
+ int tagSocketCallback(int sockFd, uint32_t tag, uid_t uid, pid_t) {
++    if (!isKernelAtLeast4_9()) return 0;
+     // Workaround for secureVPN with VpnIsolation enabled, refer to b/159994981 for details.
+     if (tag == TAG_SYSTEM_DNS) uid = AID_DNS;
+     return libnetd_updatable_tagSocket(sockFd, tag, uid, AID_DNS);
+@@ -122,6 +132,7 @@ bool initDnsResolver() {
+ 
+ int main(const int argc, const char* argv[]) {
+     if ((argc == 2) && !strcmp(argv[1], "oneshot")) {
++        if (!isKernelAtLeast4_9()) return 0;
+         setenv("NETD_ONESHOT", "1", 1);
+         return libnetd_updatable_init("/sys/fs/cgroup");
+     }
+@@ -140,16 +151,19 @@ int main(const int argc, const char* argv[]) {
+     }
+ 
+     std::string cg2_path;
+-    if (!CgroupGetControllerPath(CGROUPV2_HIERARCHY_NAME, &cg2_path)) {
+-        ALOGE("Failed to find cgroup v2 root %s", strerror(errno));
+-        exit(1);
+-    }
++    if (isKernelAtLeast4_9()) {
++        if (!CgroupGetControllerPath(CGROUPV2_HIERARCHY_NAME, &cg2_path)) {
++            ALOGE("Failed to find cgroup v2 root %s", strerror(errno));
++        }
+ 
+-    if (libnetd_updatable_init(cg2_path.c_str())) {
+-        ALOGE("libnetd_updatable_init failed");
+-        exit(1);
++        if (libnetd_updatable_init(cg2_path.c_str())) {
++            ALOGE("libnetd_updatable_init failed (bpf unsupported on legacy kernel)");
++        } else {
++            gLog.info("libnetd_updatable_init success");
++        }
++    } else {
++        ALOGI("Kernel < 4.9: skipping cgroup2 and libnetd_updatable_init");
+     }
+-    gLog.info("libnetd_updatable_init success");
+ 
+     NetlinkManager *nm = NetlinkManager::Instance();
+     if (nm == nullptr) {
+@@ -162,22 +176,21 @@ int main(const int argc, const char* argv[]) {
+     gCtls->init();
+ 
+     if (nm->start()) {
+-        ALOGE("Unable to start NetlinkManager (%s)", strerror(errno));
+-        exit(1);
++        ALOGE("Unable to start NetlinkManager (%s), continuing", strerror(errno));
+     }
+ 
+     std::unique_ptr<NFLogListener> logListener;
+     {
+         auto result = makeNFLogListener();
+         if (!isOk(result)) {
+-            ALOGE("Unable to create NFLogListener: %s", toString(result).c_str());
+-            exit(1);
+-        }
+-        logListener = std::move(result.value());
+-        auto status = gCtls->wakeupCtrl.init(logListener.get());
+-        if (!isOk(status)) {
+-            gLog.error("Unable to init WakeupController: %s", toString(status).c_str());
+-            // We can still continue without wakeup packet logging.
++            ALOGE("Unable to create NFLogListener: %s, continuing", toString(result).c_str());
++        } else {
++            logListener = std::move(result.value());
++            auto status = gCtls->wakeupCtrl.init(logListener.get());
++            if (!isOk(status)) {
++                gLog.error("Unable to init WakeupController: %s", toString(status).c_str());
++                // We can still continue without wakeup packet logging.
++            }
+         }
+     }
+ 
+@@ -188,14 +201,12 @@ int main(const int argc, const char* argv[]) {
+     setenv("ANDROID_DNS_MODE", "local", 1);
+     // Note that only call initDnsResolver after gCtls initializing.
+     if (!initDnsResolver()) {
+-        ALOGE("Unable to init resolver");
+-        exit(1);
++        ALOGE("Unable to init resolver, continuing");
+     }
+ 
+     FwmarkServer fwmarkServer(&gCtls->netCtrl, &gCtls->eventReporter);
+     if (fwmarkServer.startListener()) {
+-        ALOGE("Unable to start FwmarkServer (%s)", strerror(errno));
+-        exit(1);
++        ALOGE("Unable to start FwmarkServer (%s), continuing", strerror(errno));
+     }
+ 
+     Stopwatch subTime;
+@@ -207,8 +218,7 @@ int main(const int argc, const char* argv[]) {
+     gLog.info("Registering NetdNativeService: %" PRId64 "us", subTime.getTimeAndResetUs());
+ 
+     if ((ret = MDnsService::start()) != android::OK) {
+-        ALOGE("Unable to start MDnsService: %d", ret);
+-        exit(1);
++        ALOGE("Unable to start MDnsService: %d, continuing", ret);
+     }
+     gLog.info("Registering MDnsService: %" PRId64 "us", subTime.getTimeAndResetUs());
+ 
+diff --git a/server/netd.rc b/server/netd.rc
+index 38f7cd4c..7bfe46c1 100644
+--- a/server/netd.rc
++++ b/server/netd.rc
+@@ -10,7 +10,7 @@ service netd1shot /system/bin/netd oneshot
+     updatable
+     # these two only apply to 'netd1shot'
+     oneshot
+-    reboot_on_failure reboot,netd1shot-fail
++    # reboot_on_failure reboot,netd1shot-fail
+ 
+ # Keep in sync with 'netd1shot' above.
+ service netd /system/bin/netd
+@@ -29,8 +29,8 @@ service netd /system/bin/netd
+     # Mark it as updatable so init won't start it until all APEX packages are ready.
+     updatable
+     # for obvious reasons 'onrestart' doesn't apply to netd1shot above
+-    onrestart restart zygote
+-    onrestart restart zygote_secondary
++    # onrestart restart zygote
++    # onrestart restart zygote_secondary
+ 
+ # Moved from external/android-clat/vendor-464xlat.rc. Since
+ # clatd is modularized and shipped in apex, migrate the

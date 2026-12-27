@@ -1,0 +1,57 @@
+diff --git a/fs/Vfat.cpp b/fs/Vfat.cpp
+index 00bb8ef..2942be1 100644
+--- a/fs/Vfat.cpp
++++ b/fs/Vfat.cpp
+@@ -206,10 +206,24 @@ status_t DoMount(const std::string& source, const std::string& target, bool ro,
+ 
+     rc = mount(c_source, c_target, "vfat", flags, mountData.c_str());
+ 
++    if (rc && errno == EINVAL) {
++        // Fallback for kernels without time_offset support
++        auto fallbackData =
++            android::base::StringPrintf("utf8,uid=%d,gid=%d,fmask=%o,dmask=%o,shortname=mixed",
++                                        ownerUid, ownerGid, permMask, permMask);
++        rc = mount(c_source, c_target, "vfat", flags, fallbackData.c_str());
++    }
++
+     if (rc && errno == EROFS) {
+         LOG(ERROR) << source << " appears to be a read only filesystem - retrying mount RO";
+         flags |= MS_RDONLY;
+         rc = mount(c_source, c_target, "vfat", flags, mountData.c_str());
++        if (rc && errno == EINVAL) {
++            auto fallbackData =
++                android::base::StringPrintf("utf8,uid=%d,gid=%d,fmask=%o,dmask=%o,shortname=mixed",
++                                            ownerUid, ownerGid, permMask, permMask);
++            rc = mount(c_source, c_target, "vfat", flags, fallbackData.c_str());
++        }
+     }
+ 
+     if (rc == 0 && createLost) {
+diff --git a/vold_prepare_subdirs.cpp b/vold_prepare_subdirs.cpp
+index bd7ec4f..30326bc 100644
+--- a/vold_prepare_subdirs.cpp
++++ b/vold_prepare_subdirs.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include <cutils/fs.h>
+ #include <selinux/android.h>
++#include <selinux/selinux.h>
+ 
+ #include "Utils.h"
+ #include "android/os/IVold.h"
+@@ -98,8 +99,13 @@ static bool prepare_dir_for_user(struct selabel_handle* sehandle, mode_t mode, u
+             LOG(INFO) << "Relabelling from " << ((char*)oldsecontext.get()) << " to "
+                       << ((char*)secontext.get()) << ": " << path;
+             if (lsetfilecon(path.c_str(), secontext.get()) != 0) {
+-                PLOG(ERROR) << "Relabelling failed for: " << path;
+-                return false;
++                if ((errno == EOPNOTSUPP || errno == ENOTSUP) && security_getenforce() <= 0) {
++                    PLOG(WARNING) << "Ignoring relabel failure in permissive/disabled SELinux mode for: "
++                                  << path;
++                } else {
++                    PLOG(ERROR) << "Relabelling failed for: " << path;
++                    return false;
++                }
+             }
+         }
+     }

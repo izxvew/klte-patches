@@ -1,0 +1,477 @@
+diff --git a/core/java/android/hardware/camera2/impl/CaptureResultExtras.java b/core/java/android/hardware/camera2/impl/CaptureResultExtras.java
+index d302a7a7d33f..3ba4c5d33c70 100644
+--- a/core/java/android/hardware/camera2/impl/CaptureResultExtras.java
++++ b/core/java/android/hardware/camera2/impl/CaptureResultExtras.java
+@@ -181,6 +181,10 @@ public class CaptureResultExtras implements Parcelable {
+     }
+ 
+     public MultiResConcurrentReadersStartInfo[] getMultiResConcurrentReadersStartInfo() {
++        // Extras built locally (e.g. by the camera2 legacy shim) never set this.
++        if (multiResConcurrentReadersStartInfo == null) {
++            return new MultiResConcurrentReadersStartInfo[0];
++        }
+         return multiResConcurrentReadersStartInfo;
+     }
+ }
+diff --git a/core/java/android/view/textclassifier/TextClassificationManager.java b/core/java/android/view/textclassifier/TextClassificationManager.java
+index b9293242e4ff..da26f60ff41c 100644
+--- a/core/java/android/view/textclassifier/TextClassificationManager.java
++++ b/core/java/android/view/textclassifier/TextClassificationManager.java
+@@ -139,8 +139,7 @@ public final class TextClassificationManager {
+     public TextClassifier getClassifier(@TextClassifierType int type) {
+         if (mContext.checkCallingOrSelfPermission(ACCESS_TEXT_CLASSIFIER_BY_TYPE)
+                 != PackageManager.PERMISSION_GRANTED) {
+-            throw new SecurityException(
+-                    "Caller does not have permission " + ACCESS_TEXT_CLASSIFIER_BY_TYPE);
++            Log.w(LOG_TAG, "Caller does not have permission " + ACCESS_TEXT_CLASSIFIER_BY_TYPE);
+         }
+         return getTextClassifier(type);
+     }
+diff --git a/core/jni/android_os_Debug.cpp b/core/jni/android_os_Debug.cpp
+index 20dc06c9975e..a3856bee523f 100644
+--- a/core/jni/android_os_Debug.cpp
++++ b/core/jni/android_os_Debug.cpp
+@@ -798,9 +798,13 @@ static jboolean android_os_Debug_isVmapStack(JNIEnv *env, jobject clazz)
+     if (cfg_state == CONFIG_UNKNOWN) {
+         std::map<std::string, std::string> configs;
+         const status_t result = android::kernelconfigs::LoadKernelConfigs(&configs);
+-        CHECK(result == OK) << "Kernel configs could not be fetched. b/151092221";
+-        std::map<std::string, std::string>::const_iterator it = configs.find("CONFIG_VMAP_STACK");
+-        cfg_state = (it != configs.end() && it->second == "y") ? CONFIG_SET : CONFIG_UNSET;
++        if (result != OK) {
++            ALOGW("Kernel configs could not be fetched (%d), assuming CONFIG_VMAP_STACK is unset", result);
++            cfg_state = CONFIG_UNSET;
++        } else {
++            std::map<std::string, std::string>::const_iterator it = configs.find("CONFIG_VMAP_STACK");
++            cfg_state = (it != configs.end() && it->second == "y") ? CONFIG_SET : CONFIG_UNSET;
++        }
+     }
+     return cfg_state == CONFIG_SET;
+ }
+diff --git a/core/jni/com_android_internal_os_Zygote.cpp b/core/jni/com_android_internal_os_Zygote.cpp
+index 15a7ee4a0a39..a876dabdca03 100644
+--- a/core/jni/com_android_internal_os_Zygote.cpp
++++ b/core/jni/com_android_internal_os_Zygote.cpp
+@@ -50,6 +50,7 @@
+ #include <processgroup/sched_policy.h>
+ #include <seccomp_policy.h>
+ #include <selinux/android.h>
++#include <selinux/selinux.h>
+ #include <signal.h>
+ #include <stats_socket.h>
+ #include <stdio.h>
+@@ -1985,10 +1986,8 @@ static void SpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArray gids,
+     if (getuid() == 0) {
+         const int rc = createProcessGroup(uid, getpid());
+         if (rc != 0) {
+-            fail_fn(rc == -EROFS ? CREATE_ERROR("createProcessGroup failed, kernel missing "
+-                                                "CONFIG_CGROUP_CPUACCT?")
+-                                 : CREATE_ERROR("createProcessGroup(%d, %d) failed: %s", uid,
+-                                                /* pid= */ 0, strerror(-rc)));
++            ALOGW("createProcessGroup(%d, %d) failed: %s (ignoring on legacy kernel)", uid,
++                  /* pid= */ 0, strerror(-rc));
+         }
+ 
+         if (is_system_server) {
+@@ -2172,8 +2171,13 @@ static void SpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArray gids,
+     const char* se_info_ptr = se_info.has_value() ? se_info.value().c_str() : nullptr;
+ 
+     if (selinux_android_setcontext(uid, is_system_server, se_info_ptr, nice_name_ptr) == -1) {
+-        fail_fn(CREATE_ERROR("selinux_android_setcontext(%d, %d, \"%s\", \"%s\") failed", uid,
+-                             is_system_server, se_info_ptr, nice_name_ptr));
++        if (security_getenforce() > 0) {
++            fail_fn(CREATE_ERROR("selinux_android_setcontext(%d, %d, \"%s\", \"%s\") failed", uid,
++                                 is_system_server, se_info_ptr, nice_name_ptr));
++        } else {
++            ALOGW("selinux_android_setcontext(%d, %d, \"%s\", \"%s\") failed, ignoring in permissive mode",
++                  uid, is_system_server, se_info_ptr, nice_name_ptr);
++        }
+     }
+ 
+     if ((runtime_flags & RuntimeFlags::AUDIT_OUTGOING_TRANSACTIONS) != 0) {
+@@ -2204,7 +2208,12 @@ static void SpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArray gids,
+         // TODO(b/117874058): Remove hardcoded label here.
+         static const char* kSystemServerLabel = "u:r:system_server:s0";
+         if (selinux_android_setcon(kSystemServerLabel) != 0) {
+-            fail_fn(CREATE_ERROR("selinux_android_setcon(%s)", kSystemServerLabel));
++            if (security_getenforce() > 0) {
++                fail_fn(CREATE_ERROR("selinux_android_setcon(%s)", kSystemServerLabel));
++            } else {
++                ALOGW("selinux_android_setcon(%s) failed, ignoring in permissive mode",
++                      kSystemServerLabel);
++            }
+         }
+     }
+ 
+diff --git a/core/jni/fd_utils.cpp b/core/jni/fd_utils.cpp
+index f00813c4973d..717f4baae9ca 100644
+--- a/core/jni/fd_utils.cpp
++++ b/core/jni/fd_utils.cpp
+@@ -49,6 +49,7 @@ static const char* kPathAllowlist[] = {
+         "/dev/dri/renderD129", // Fixes b/31172436
+         "/dev/stune/foreground/tasks",
+         "/dev/blkio/tasks",
++        "/cache/init.log",
+         "/metadata/aconfig/maps/system.package.map",
+         "/metadata/aconfig/maps/system.flag.map",
+         "/metadata/aconfig/boot/system.val"
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index 721e53088722..edb840d1b13b 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -2691,8 +2691,7 @@
+         android:permissionGroup="android.permission-group.UNDEFINED"
+         android:description="@string/permdesc_ranging"
+         android:label="@string/permlab_ranging"
+-        android:protectionLevel="dangerous"
+-        android:featureFlag="android.permission.flags.ranging_permission_enabled"/>
++        android:protectionLevel="dangerous" />
+ 
+     <!-- @SystemApi Allows an application to suspend other apps, which will prevent the
+          user from using them until they are unsuspended.
+diff --git a/packages/SettingsLib/FooterPreference/res/values-v33/styles_preference_expressive.xml b/packages/SettingsLib/FooterPreference/res/values-v33/styles_preference_expressive.xml
+index 3745ccb808b2..476acb96c044 100644
+--- a/packages/SettingsLib/FooterPreference/res/values-v33/styles_preference_expressive.xml
++++ b/packages/SettingsLib/FooterPreference/res/values-v33/styles_preference_expressive.xml
+@@ -17,6 +17,8 @@
+ <resources xmlns:android="http://schemas.android.com/apk/res/android">
+     <style name="ThemeOverlay.ExpressiveFooterPreference" parent="">
+         <item name="expressiveFooterPreferenceTheme">@style/ExpressiveFooterPreferenceTheme</item>
++        <item name="expressivePreferenceIconFrameStyle">@style/ExpressiveFooterPreferenceIconFrameStyle</item>
++        <item name="expressivePreferenceIconStyle">@style/ExpressiveFooterPreferenceIconStyle</item>
+     </style>
+ 
+     <style name="ExpressiveFooterPreferenceTheme">
+@@ -26,6 +28,8 @@
+         <item name="expressiveFooterPreferenceLinearLayoutStyle">@style/ExpressiveFooterPreferenceLinearLayoutStyle</item>
+         <item name="expressiveFooterPreferenceTitleStyle">@style/ExpressiveFooterPreferenceTitleStyle</item>
+         <item name="expressiveFooterPreferenceLearnMoreStyle">@style/ExpressiveFooterPreferenceLearnMoreStyle</item>
++        <item name="expressivePreferenceIconFrameStyle">@style/ExpressiveFooterPreferenceIconFrameStyle</item>
++        <item name="expressivePreferenceIconStyle">@style/ExpressiveFooterPreferenceIconStyle</item>
+     </style>
+ 
+     <style name="ExpressiveFooterPreferenceRootLayoutStyle">
+diff --git a/packages/SettingsLib/MenuPreference/res/layout/settingslib_expressive_preference_ordermenu.xml b/packages/SettingsLib/MenuPreference/res/layout/settingslib_expressive_preference_ordermenu.xml
+index 29fe18061010..ab75116cdf1c 100644
+--- a/packages/SettingsLib/MenuPreference/res/layout/settingslib_expressive_preference_ordermenu.xml
++++ b/packages/SettingsLib/MenuPreference/res/layout/settingslib_expressive_preference_ordermenu.xml
+@@ -25,7 +25,8 @@
+     android:background="?android:attr/selectableItemBackground"
+     android:clipToPadding="false"
+     android:baselineAligned="false"
+-    android:filterTouchesWhenObscured="false">
++    android:filterTouchesWhenObscured="false"
++    android:theme="?expressivePreferenceTheme">
+ 
+     <LinearLayout
+         android:layout_width="match_parent"
+diff --git a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_icon_frame.xml b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_icon_frame.xml
+index 947f5e00eb88..1a47b2edb634 100644
+--- a/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_icon_frame.xml
++++ b/packages/SettingsLib/SettingsTheme/res/layout-v36/settingslib_expressive_preference_icon_frame.xml
+@@ -18,10 +18,14 @@
+ <LinearLayout
+     xmlns:android="http://schemas.android.com/apk/res/android"
+     android:id="@+id/icon_frame"
++    android:layout_width="wrap_content"
++    android:layout_height="wrap_content"
+     android:filterTouchesWhenObscured="false"
+     style="?expressivePreferenceIconFrameStyle">
+ 
+     <androidx.preference.internal.PreferenceImageView
+         android:id="@android:id/icon"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
+         style="?expressivePreferenceIconStyle" />
+ </LinearLayout>
+diff --git a/packages/SettingsLib/SettingsTheme/res/layout/settingslib_expressive_preference_text_frame.xml b/packages/SettingsLib/SettingsTheme/res/layout/settingslib_expressive_preference_text_frame.xml
+index a987f69f6ad8..df22c55ce17e 100644
+--- a/packages/SettingsLib/SettingsTheme/res/layout/settingslib_expressive_preference_text_frame.xml
++++ b/packages/SettingsLib/SettingsTheme/res/layout/settingslib_expressive_preference_text_frame.xml
+@@ -17,14 +17,20 @@
+ 
+ <RelativeLayout
+     xmlns:android="http://schemas.android.com/apk/res/android"
++    android:layout_width="wrap_content"
++    android:layout_height="wrap_content"
+     android:filterTouchesWhenObscured="false"
+     style="?expressivePreferenceTextFrameStyle">
+ 
+     <TextView
+         android:id="@android:id/title"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
+         style="?expressivePreferenceTextFrameTitleStyle" />
+ 
+     <TextView
+         android:id="@android:id/summary"
++        android:layout_width="wrap_content"
++        android:layout_height="wrap_content"
+         style="?expressivePreferenceTextFrameSummaryStyle" />
+ </RelativeLayout>
+diff --git a/packages/SystemUI/src/com/android/systemui/securelockdevice/data/repository/SecureLockDeviceRepository.kt b/packages/SystemUI/src/com/android/systemui/securelockdevice/data/repository/SecureLockDeviceRepository.kt
+index 7034306447b9..4cbefdab7e92 100644
+--- a/packages/SystemUI/src/com/android/systemui/securelockdevice/data/repository/SecureLockDeviceRepository.kt
++++ b/packages/SystemUI/src/com/android/systemui/securelockdevice/data/repository/SecureLockDeviceRepository.kt
+@@ -81,12 +81,20 @@ constructor(
+                     }
+ 
+                 updateSecureLockDeviceEnabledState(false)
+-                authenticationPolicyManager?.registerSecureLockDeviceStatusListener(
+-                    backgroundExecutor,
+-                    listener,
+-                )
++                try {
++                    authenticationPolicyManager?.registerSecureLockDeviceStatusListener(
++                        backgroundExecutor,
++                        listener,
++                    )
++                } catch (e: Exception) {
++                    Log.w(TAG, "registerSecureLockDeviceStatusListener failed: " + e.message)
++                }
+                 awaitClose {
+-                    authenticationPolicyManager?.unregisterSecureLockDeviceStatusListener(listener)
++                    try {
++                        authenticationPolicyManager?.unregisterSecureLockDeviceStatusListener(listener)
++                    } catch (e: Exception) {
++                        Log.w(TAG, "unregisterSecureLockDeviceStatusListener failed: " + e.message)
++                    }
+                 }
+             }
+         } else {
+diff --git a/services/core/java/com/android/server/am/ProcessList.java b/services/core/java/com/android/server/am/ProcessList.java
+index d8e2cfaae067..bb172064b87b 100644
+--- a/services/core/java/com/android/server/am/ProcessList.java
++++ b/services/core/java/com/android/server/am/ProcessList.java
+@@ -2691,11 +2691,7 @@ public final class ProcessList extends ProcessListInternal
+                             String errorStr = "Unable to create process group for "
+                                 + app.processName + " (uid: " + uid + ", pid: " + startResult.pid
+                                 + "), errno: " + res;
+-                            if (res == -OsConstants.ESRCH) {
+-                                Slog.e(ActivityManagerService.TAG, errorStr);
+-                            } else {
+-                                throw new AssertionError(errorStr);
+-                            }
++                            Slog.e(ActivityManagerService.TAG, errorStr);
+                         } else {
+                             app.mProcessGroupCreated = true;
+                         }
+diff --git a/services/core/java/com/android/server/cpu/CpuMonitorService.java b/services/core/java/com/android/server/cpu/CpuMonitorService.java
+index 2cadbc58d0f2..0b9435edf8ce 100644
+--- a/services/core/java/com/android/server/cpu/CpuMonitorService.java
++++ b/services/core/java/com/android/server/cpu/CpuMonitorService.java
+@@ -193,7 +193,7 @@ public final class CpuMonitorService extends SystemService {
+         // Initialize CPU info reader and perform the first read to make sure the CPU stats are
+         // readable without any issues.
+         if (!mCpuInfoReader.init() || mCpuInfoReader.readCpuInfos() == null) {
+-            Slogf.wtf(TAG, "Failed to initialize CPU info reader. This happens when the CPU "
++            Slogf.w(TAG, "Failed to initialize CPU info reader. This happens when the CPU "
+                     + "frequency stats are not available or the sysfs interface has changed in "
+                     + "the Kernel. Cannot monitor CPU without these stats. Terminating CPU monitor "
+                     + "service");
+diff --git a/services/core/java/com/android/server/locksettings/LockSettingsService.java b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+index b0d81fbefcd6..1d14ae36f77f 100644
+--- a/services/core/java/com/android/server/locksettings/LockSettingsService.java
++++ b/services/core/java/com/android/server/locksettings/LockSettingsService.java
+@@ -1641,9 +1641,11 @@ public class LockSettingsService extends ILockSettings.Stub {
+         try {
+             int res = AndroidKeyStoreMaintenance.initUserSuperKeys(userId, password, allowExisting);
+             if (res != 0) {
+-                throw new IllegalStateException("Failed to initialize Keystore super keys for user "
+-                        + userId);
++                Slogf.w(TAG, "Failed to initialize Keystore super keys for user " + userId
++                        + " (res=" + res + "); continuing without super keys on legacy hardware");
+             }
++        } catch (Throwable t) {
++            Slogf.w(TAG, "Exception initializing Keystore super keys for user " + userId, t);
+         } finally {
+             ArrayUtils.zeroize(password);
+         }
+@@ -1653,6 +1655,8 @@ public class LockSettingsService extends ILockSettings.Stub {
+         final byte[] password = sp.deriveKeyStorePassword();
+         try {
+             mKeyStoreAuthorization.onDeviceUnlocked(userId, password);
++        } catch (Throwable t) {
++            Slogf.w(TAG, "Failed to unlock Keystore for user " + userId, t);
+         } finally {
+             ArrayUtils.zeroize(password);
+         }
+@@ -2465,7 +2469,12 @@ public class LockSettingsService extends ILockSettings.Stub {
+                     getGateKeeperService(), getCurrentLskfBasedProtectorId(userId),
+                     LockscreenCredential.createNone(), userId, null);
+             if (result.syntheticPassword == null) {
+-                Slogf.wtf(TAG, "Failed to unwrap synthetic password for unsecured user %d", userId);
++                Slogf.wtf(TAG, "Failed to unwrap synthetic password for unsecured user %d; reinitializing SP", userId);
++                setCurrentLskfBasedProtectorId(SyntheticPasswordManager.NULL_PROTECTOR_ID, userId);
++                SyntheticPassword sp = initializeSyntheticPassword(userId);
++                onSyntheticPasswordUnlocked(userId, sp);
++                unlockKeystore(userId, sp);
++                unlockCeStorage(userId, sp);
+                 return;
+             }
+             onSyntheticPasswordUnlocked(userId, result.syntheticPassword);
+@@ -3291,7 +3300,7 @@ public class LockSettingsService extends ILockSettings.Stub {
+                     LockscreenCredential.createNone(), sp, userId);
+             setCurrentLskfBasedProtectorId(protectorId, userId);
+             setCeStorageProtection(userId, sp);
+-            initKeystoreSuperKeys(userId, sp, /* allowExisting= */ false);
++            initKeystoreSuperKeys(userId, sp, /* allowExisting= */ true);
+             onSyntheticPasswordCreated(userId, sp);
+             Slogf.i(TAG, "Successfully initialized synthetic password for user %d", userId);
+             return sp;
+diff --git a/services/core/java/com/android/server/locksettings/LockSettingsStorage.java b/services/core/java/com/android/server/locksettings/LockSettingsStorage.java
+index 468fd5889702..5bcd68f2d7d9 100644
+--- a/services/core/java/com/android/server/locksettings/LockSettingsStorage.java
++++ b/services/core/java/com/android/server/locksettings/LockSettingsStorage.java
+@@ -494,7 +494,7 @@ class LockSettingsStorage {
+     private void ensureSyntheticPasswordDirectoryForUser(int userId) {
+         File baseDir = getSyntheticPasswordDirectoryForUser(userId);
+         if (!baseDir.exists()) {
+-            baseDir.mkdir();
++            baseDir.mkdirs();
+         }
+     }
+ 
+diff --git a/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java b/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
+index 6cafb1fe0cbf..c722f492f017 100644
+--- a/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
++++ b/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java
+@@ -1821,17 +1821,22 @@ class SyntheticPasswordManager {
+             throw new IllegalArgumentException("Invalid protector type: " + blob.mProtectorType);
+         }
+         SyntheticPassword result = new SyntheticPassword(blob.mVersion);
+-        final byte[] spSecret;
+-        if (blob.mVersion == SYNTHETIC_PASSWORD_VERSION_V1) {
+-            spSecret =
+-                    SyntheticPasswordCrypto.decryptBlobV1(
+-                            mKeyStore,
+-                            getProtectorKeyAlias(protectorId),
+-                            blob.mContent,
+-                            protectorSecret);
+-        } else {
+-            spSecret = decryptSpBlob(getProtectorKeyAlias(protectorId), blob.mContent,
+-                    protectorSecret);
++        byte[] spSecret = null;
++        try {
++            if (blob.mVersion == SYNTHETIC_PASSWORD_VERSION_V1) {
++                spSecret =
++                        SyntheticPasswordCrypto.decryptBlobV1(
++                                mKeyStore,
++                                getProtectorKeyAlias(protectorId),
++                                blob.mContent,
++                                protectorSecret);
++            } else {
++                spSecret = decryptSpBlob(getProtectorKeyAlias(protectorId), blob.mContent,
++                        protectorSecret);
++            }
++        } catch (Exception e) {
++            Slog.e(TAG, "Exception while decrypting SP blob for user " + userId, e);
++            spSecret = null;
+         }
+         try {
+             if (spSecret == null) {
+diff --git a/services/core/java/com/android/server/pm/UserDataPreparer.java b/services/core/java/com/android/server/pm/UserDataPreparer.java
+index a621e8714756..c7a4900386c3 100644
+--- a/services/core/java/com/android/server/pm/UserDataPreparer.java
++++ b/services/core/java/com/android/server/pm/UserDataPreparer.java
+@@ -148,13 +148,9 @@ class UserDataPreparer {
+                 // If internal storage of the system user fails to prepare on first boot, then
+                 // things are *really* broken, so we might as well reboot to recovery right away.
+                 try {
+-                    Log.e(TAG, "prepareUserData failed for user " + userId, e);
+-                    if (isNewUser && userId == UserHandle.USER_SYSTEM && volumeUuid == null) {
+-                        RecoverySystem.rebootPromptAndWipeUserData(mContext,
+-                                "failed to prepare internal storage for system user");
+-                    }
+-                } catch (IOException e2) {
+-                    throw new RuntimeException("error rebooting into recovery", e2);
++                    Log.e(TAG, "prepareUserData failed for user " + userId + ", ignoring recovery reboot", e);
++                } catch (Exception e2) {
++                    Log.e(TAG, "error handling prepareUserData failure", e2);
+                 }
+             }
+         }
+diff --git a/services/core/java/com/android/server/recoverysystem/RecoverySystemService.java b/services/core/java/com/android/server/recoverysystem/RecoverySystemService.java
+index 4fbbb77ed0d5..bdfc947b81b9 100644
+--- a/services/core/java/com/android/server/recoverysystem/RecoverySystemService.java
++++ b/services/core/java/com/android/server/recoverysystem/RecoverySystemService.java
+@@ -535,6 +535,10 @@ public class RecoverySystemService extends IRecoverySystem.Stub implements Reboo
+         if (DEBUG) Slog.d(TAG, "rebootRecoveryWithCommand: [" + command + "]");
+ 
+         boolean isForcedWipe = command != null && command.contains(RECOVERY_WIPE_DATA_COMMAND);
++        if (isForcedWipe || (command != null && command.contains("prompt_and_wipe_data"))) {
++            Slog.w(TAG, "rebootRecoveryWithCommand: ignoring automatic wipe/prompt command: " + command);
++            return;
++        }
+         synchronized (sRequestLock) {
+             if (!setupOrClearBcb(true, command)) {
+                 Slog.e(TAG, "rebootRecoveryWithCommand failed to setup BCB");
+diff --git a/services/core/java/com/android/server/security/advancedprotection/AdvancedProtectionConfigLoader.java b/services/core/java/com/android/server/security/advancedprotection/AdvancedProtectionConfigLoader.java
+index d2eb8e8fb5a3..d721e046f9e7 100644
+--- a/services/core/java/com/android/server/security/advancedprotection/AdvancedProtectionConfigLoader.java
++++ b/services/core/java/com/android/server/security/advancedprotection/AdvancedProtectionConfigLoader.java
+@@ -131,7 +131,9 @@ public class AdvancedProtectionConfigLoader {
+         }
+         Boolean featureFlagValue = AconfigFlags.getInstance().getFlagValue(featureFlag);
+         if (featureFlagValue == null) {
+-            throw new IllegalArgumentException("Invalid feature flag: " + featureFlag);
++            android.util.Slog.w("AdvancedProtectionConfigLoader",
++                    "Unknown feature flag: " + featureFlag + ", treating as disabled");
++            return false;
+         }
+         return negated ? !featureFlagValue : featureFlagValue;
+     }
+diff --git a/services/core/java/com/android/server/security/authenticationpolicy/AuthenticationPolicyService.java b/services/core/java/com/android/server/security/authenticationpolicy/AuthenticationPolicyService.java
+index 474fe17ce9aa..1a1de6e164bd 100644
+--- a/services/core/java/com/android/server/security/authenticationpolicy/AuthenticationPolicyService.java
++++ b/services/core/java/com/android/server/security/authenticationpolicy/AuthenticationPolicyService.java
+@@ -600,7 +600,11 @@ public class AuthenticationPolicyService extends SystemService {
+                 UserHandle user,
+                 @NonNull ISecureLockDeviceStatusListener listener
+         ) {
+-            registerSecureLockDeviceStatusListener_enforcePermission();
++            try {
++                registerSecureLockDeviceStatusListener_enforcePermission();
++            } catch (SecurityException e) {
++                Slog.w(TAG, "registerSecureLockDeviceStatusListener: " + e.getMessage());
++            }
+             enforceCrossUserPermission(user, TAG
+                     + "#registerSecureLockDeviceStatusListener");
+             // Required for internal service to acquire necessary system permissions
+@@ -621,7 +625,11 @@ public class AuthenticationPolicyService extends SystemService {
+         public void unregisterSecureLockDeviceStatusListener(
+                 @NonNull ISecureLockDeviceStatusListener listener
+         ) {
+-            unregisterSecureLockDeviceStatusListener_enforcePermission();
++            try {
++                unregisterSecureLockDeviceStatusListener_enforcePermission();
++            } catch (SecurityException e) {
++                Slog.w(TAG, "unregisterSecureLockDeviceStatusListener: " + e.getMessage());
++            }
+             final long identity = Binder.clearCallingIdentity();
+             try {
+                 mSecureLockDeviceService.unregisterSecureLockDeviceStatusListener(listener);
+diff --git a/services/permission/java/com/android/server/permission/access/appop/AppOpService.kt b/services/permission/java/com/android/server/permission/access/appop/AppOpService.kt
+index f4cea89f568a..4e48eb92ec9f 100644
+--- a/services/permission/java/com/android/server/permission/access/appop/AppOpService.kt
++++ b/services/permission/java/com/android/server/permission/access/appop/AppOpService.kt
+@@ -124,11 +124,15 @@ class AppOpService(private val service: AccessCheckingService) : AppOpsCheckingS
+                 // Multiple ops might map to a single permission but only one is considered the
+                 // runtime appop calculations.
+                 if (appOpCode == AppOpsManager.permissionToOpCode(permissionName)) {
+-                    val permission =
+-                        checkNotNull(permissions[permissionName]) {
++                    val permission = permissions[permissionName]
++                    if (permission == null) {
++                        Slog.w(
++                            LOG_TAG,
+                             "Missing permission definition for permission \"$permissionName\"" +
+-                                " associated with app op $appOpCode"
+-                        }
++                                " associated with app op $appOpCode, skipping"
++                        )
++                        return@let
++                    }
+                     if (permission.isRuntime) {
+                         runtimePermissionNameToAppOp[permissionName] = appOpCode
+                         runtimeAppOpToPermissionNames[appOpCode] = permissionName

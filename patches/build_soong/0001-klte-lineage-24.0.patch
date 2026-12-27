@@ -1,0 +1,52 @@
+diff --git a/android/image.go b/android/image.go
+index 5ca2fe76e..9acbeee2d 100644
+--- a/android/image.go
++++ b/android/image.go
+@@ -289,6 +289,17 @@ func (imageTransitionMutator) IncomingTransition(ctx IncomingTransitionContext,
+ 		}
+ 		return variations[0]
+ 	}
++	// On non-Treble devices where vendor/product reside inside system, the system filesystem
++	// requests CoreVariation for modules whose PartitionTag is "system". Map CoreVariation to
++	// VendorVariation or ProductVariation when CoreVariation is not available on the target.
++	if incomingVariation == CoreVariation && !InList(CoreVariation, variations) {
++		if ctx.DeviceConfig().VendorPath() != VendorVariation && InList(VendorVariation, variations) {
++			return VendorVariation
++		}
++		if ctx.DeviceConfig().ProductPath() != ProductVariation && InList(ProductVariation, variations) {
++			return ProductVariation
++		}
++	}
+ 	return incomingVariation
+ }
+ 
+diff --git a/ui/build/androidmk_denylist.go b/ui/build/androidmk_denylist.go
+index ea4c65c9d..5f957be2b 100644
+--- a/ui/build/androidmk_denylist.go
++++ b/ui/build/androidmk_denylist.go
+@@ -40,7 +40,7 @@ var androidmk_denylist []string = []string{
+ 	"hardware/interfaces/",
+ 	"hardware/libhardware/",
+ 	"hardware/libhardware_legacy/",
+-	"hardware/ril/",
++	//"hardware/ril/",
+ 	// Do not block other directories in kernel/, see b/319658303.
+ 	"kernel/configs/",
+ 	"kernel/prebuilts/",
+diff --git a/ui/build/soong.go b/ui/build/soong.go
+index 4521b4abe..3c70aaa86 100644
+--- a/ui/build/soong.go
++++ b/ui/build/soong.go
+@@ -215,6 +215,12 @@ func (pb PrimaryBuilderFactory) primaryBuilderInvocation(config Config) bootstra
+ 
+ 	commonArgs = append(commonArgs, "-l", filepath.Join(pb.config.FileListDir(), "Android.bp.list"))
+ 	invocationEnv := make(map[string]string)
++	if v := os.Getenv("GOGC"); v != "" {
++		invocationEnv["GOGC"] = v
++	}
++	if v := os.Getenv("GOMEMLIMIT"); v != "" {
++		invocationEnv["GOMEMLIMIT"] = v
++	}
+ 	if pb.debugPort != "" {
+ 		//debug mode
+ 		commonArgs = append(commonArgs, "--delve_listen", pb.debugPort,

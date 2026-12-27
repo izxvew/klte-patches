@@ -1,0 +1,46 @@
+# LineageOS 24.0 (Android 17) Patches & Local Manifest for Samsung Galaxy S5 (`klte`)
+
+Full (non-Go) LineageOS 24.0 build manifest and AOSP platform patchset for Samsung Galaxy S5 (`klte` / SM-G900F, Qualcomm MSM8974PRO / Linux 3.4.113).
+
+## Reproducible Build Instructions
+
+1. **Initialize LineageOS 24.0 tree**:
+   ```bash
+   mkdir -p ~/lineage-24 && cd ~/lineage-24
+   repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs
+   ```
+
+2. **Install local manifest**:
+   ```bash
+   mkdir -p .repo/local_manifests
+   cp /path/to/klte-patches/roomservice.xml .repo/local_manifests/roomservice.xml
+   ```
+
+3. **Sync sources**:
+   ```bash
+   repo sync -c --no-clone-bundle --no-tags -j$(nproc)
+   ```
+
+4. **Apply platform patches & create MSM8974 CAF symlinks**:
+   ```bash
+   /path/to/klte-patches/apply.sh ~/lineage-24
+   ```
+
+5. **Build**:
+   ```bash
+   source build/envsetup.sh
+   breakfast klte
+   m bacon
+   ```
+
+## Notes
+- **SELinux**: `external/selinux` is untouched upstream AOSP (`restorecon`, `/dev` labeling, and per-app SELinux domains are active; kernel currently boots with `androidboot.selinux=permissive` during bring-up).
+- **Boot image & DTB**: `dtbToolLineage` is built from source (`system/tools/dtbtool`), `mkbootimg` uses AOSP `system/tools/mkbootimg` patched with `--dt`, and `device/samsung/msm8974-common/mkbootimg.mk` appends `SEANDROIDENFORCE`.
+- **Kernel 3.4**: includes `olddefconfig` alias, Android 17 `AVTAB_XPERMS_NLMSG` handling, `rtnetlink` unknown-attribute tolerance, `DM_VERITY`, `TMPFS_XATTR`, `IKCONFIG_PROC`, and binder/cgroups/USB backports.
+
+## Credits
+- LineageOS & LineageOS-UL (`msm8974` CAF HALs, `sepolicy-legacy`, `dtbtool`)
+- `marcogiannetta-pi` (MSM8974 LineageOS 24 platform & kernel backports)
+- `rINanDO` (`bionic` linker shim/SDK override & legacy kernel patches)
+- `Yanny57` (`klte` LineageOS 24 fixes: `IRadio 1.4`, `mkbootimg --dt`, `tombstoned`, `Camera2`, `olddefconfig`, `avtab`/`rtnetlink`)
+- `Khalvat-M` (base `klte` / `msm8974-common` / `vendor_samsung` trees)
