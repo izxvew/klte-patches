@@ -1,3 +1,15 @@
+diff --git a/libc/SECCOMP_ALLOWLIST_SYSTEM.TXT b/libc/SECCOMP_ALLOWLIST_SYSTEM.TXT
+index 54544110c..31049ef6a 100644
+--- a/libc/SECCOMP_ALLOWLIST_SYSTEM.TXT
++++ b/libc/SECCOMP_ALLOWLIST_SYSTEM.TXT
+@@ -2,3 +2,7 @@
+ # Note that the resultant policy is applied only to zygote spawned processes.
+ #
+ # This file is processed by a python script named genseccomp.py.
++
++# Needed by bionic's renameat2 -> renameat fallback on legacy kernels (Linux 3.4)
++renameat(int, const char*, int, const char*)  arm,x86,arm64,x86_64
++rename(const char *oldpath, const char *newpath)  lp32
 diff --git a/libc/SYSCALLS.TXT b/libc/SYSCALLS.TXT
 index 3622ca4f4..df0851875 100644
 --- a/libc/SYSCALLS.TXT

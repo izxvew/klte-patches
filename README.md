@@ -34,7 +34,7 @@ Full (non-Go) LineageOS 24.0 build manifest and AOSP platform patchset for Samsu
    ```
 
 ## Notes
-- **SELinux**: `external/selinux` is untouched upstream AOSP (`restorecon`, `/dev` labeling, and per-app SELinux domains are active; kernel currently boots with `androidboot.selinux=permissive` during bring-up).
+- **SELinux Enforcing**: `external/selinux` and `system/core/init/selinux.cpp` are untouched upstream AOSP (`restorecon`, `/dev` labeling, per-app SELinux domains, and `getenforce == Enforcing` are all active). `system/sepolicy` includes the ION sepolicy revert plus `system_server_startup` ashmem JIT and `mediacodeclist_generator` rules; `bionic` allows `renameat`/`rename` in `SECCOMP_ALLOWLIST_SYSTEM.TXT` for Linux 3.4 `system_server` seccomp.
 - **Boot image & DTB**: `dtbToolLineage` is built from source (`system/tools/dtbtool`), `mkbootimg` uses AOSP `system/tools/mkbootimg` patched with `--dt`, and `device/samsung/msm8974-common/mkbootimg.mk` appends `SEANDROIDENFORCE`.
 - **Kernel 3.4**: includes `olddefconfig` alias, Android 17 `AVTAB_XPERMS_NLMSG` handling, `rtnetlink` unknown-attribute tolerance, `DM_VERITY`, `TMPFS_XATTR`, `IKCONFIG_PROC`, and binder/cgroups/USB backports.
 
