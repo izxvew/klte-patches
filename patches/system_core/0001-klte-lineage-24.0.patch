@@ -395,10 +395,20 @@ index 2ca90c395..8fe7a9fae 100644
   * The metadata of the frame data.
   */
 diff --git a/rootdir/init.rc b/rootdir/init.rc
-index 56024b939..e699a0842 100644
+index 56024b939..ffbb79842 100644
 --- a/rootdir/init.rc
 +++ b/rootdir/init.rc
-@@ -1263,6 +1263,8 @@ on boot
+@@ -1001,6 +1001,9 @@ on post-fs-data
+     # Set the casefold flag on /data/media.  For upgrades, a restorecon can be
+     # needed first to relabel the directory from media_rw_data_file.
+     restorecon /data/media
++    chown media_rw media_rw /data/media/0
++    chmod 0770 /data/media/0
++    restorecon /data/media/0
+     start casefolding_remover
+     wait_for_prop ro.casefolding.adjusted 1
+ 
+@@ -1263,6 +1266,8 @@ on boot
      class_start hal
  
      class_start core
